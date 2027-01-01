@@ -2,6 +2,24 @@ package com.lin.xmly.transcript
 
 data class WordCue(val from: Long, val to: Long, val offset: Int, val limit: Int)
 
+/** Both inputs are ordered. Seeking can fill a gap ahead of already saved speech. */
+internal fun List<Paragraph>.withPreview(live: List<Paragraph>): List<Paragraph> = when {
+    live.isEmpty() -> this
+    isEmpty() -> live
+    last().start <= live.first().start -> this + live
+    live.last().start < first().start -> live + this
+    else -> buildList(size + live.size) {
+        var i = 0
+        for (row in live) {
+            while (i < this@withPreview.size && this@withPreview[i].start <= row.start) {
+                add(this@withPreview[i++])
+            }
+            add(row)
+        }
+        while (i < this@withPreview.size) add(this@withPreview[i++])
+    }
+}
+
 data class Paragraph(val start: Long, val end: Long, val text: String, val cues: List<WordCue> = emptyList()) {
     fun highlighted(ms: Long): Int {
         if (ms < start) return 0
@@ -150,26 +168,58 @@ class Mono16k(private val rate: Int, private val channels: Int) {
     init { require(rate > 0 && channels > 0) }
     private var remaining = rate
     private var sum = 0L
+    private val divisor = rate.toLong() * channels
+    private var inputBlock = ShortArray(0)
+    internal var output = ShortArray(0)
+        private set
 
     fun convert(input: java.nio.ShortBuffer): ShortArray {
-        val output = ShortArray((input.remaining() / channels * 16000L / rate).toInt() + 1)
+        val size = convertBlock(input)
+        return output.copyOf(size)
+    }
+
+    /** The recognizer consumes output[0 until size] synchronously before the next block. */
+    internal fun convertBlock(input: java.nio.ShortBuffer): Int {
+        val frames = input.remaining() / channels
+        if (frames == 0) return 0
+        val capacity = ((frames * 16000L + rate - 1) / rate).toInt()
+        if (output.size < capacity) output = ShortArray(capacity)
+        if (rate == 16000 && channels == 1) {
+            input.get(output, 0, frames)
+            return frames
+        }
+        val count = frames * channels
+        if (inputBlock.size < count) inputBlock = ShortArray(count)
+        input.get(inputBlock, 0, count)
+        val pcm = inputBlock
+        val dest = output
+        var i = 0
         var size = 0
-        while (input.remaining() >= channels) {
-            var sample = 0
-            repeat(channels) { sample += input.get().toInt() }
-            var weight = 16000
-            while (weight > 0) {
-                val used = minOf(remaining, weight)
-                sum += sample.toLong() * used
-                weight -= used
-                remaining -= used
-                if (remaining == 0) {
-                    output[size++] = (sum / rate / channels).toShort()
-                    remaining = rate
-                    sum = 0
+        var left = remaining
+        var total = sum
+        while (i < count) {
+            val sample = when (channels) {
+                1 -> pcm[i++].toInt()
+                2 -> pcm[i++].toInt() + pcm[i++]
+                else -> {
+                    var mixed = 0
+                    repeat(channels) { mixed += pcm[i++].toInt() }
+                    mixed
                 }
             }
+            var weight = 16000
+            while (weight >= left) {
+                total += sample.toLong() * left
+                dest[size++] = (total / divisor).toShort()
+                weight -= left
+                left = rate
+                total = 0L
+            }
+            left -= weight
+            total += sample.toLong() * weight
         }
-        return output.copyOf(size)
+        remaining = left
+        sum = total
+        return size
     }
 }

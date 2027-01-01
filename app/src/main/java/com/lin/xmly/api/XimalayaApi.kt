@@ -63,7 +63,7 @@ class XimalayaApi(
         checkRet(json, "搜索")
         val data = json.optJSONObject("data")
         if (data?.optString("reason") == "risk invalid") {
-            throw ApiException("搜索被平台风控拦住了。先扫码登录，或稍后再试", 429)
+            throw ApiException("搜索被平台风控拦住了。先登录，或稍后再试", 429)
         }
         val response = data?.optJSONObject("result")?.optJSONObject("response")
         val docs = response?.optJSONArray("docs")
@@ -323,7 +323,7 @@ class XimalayaApi(
         if (list == null || list.length() == 0) {
             throw ApiException(
                 if (cookieProvider().isNullOrBlank()) {
-                    "这一集需要登录后播放。去「我的」扫码登录再试"
+                    "这一集需要登录后播放。去「我的」登录再试"
                 } else {
                     "这一集没有可播放地址，可能是付费/VIP 内容且当前账号未购买，或已下架"
                 }
@@ -348,7 +348,7 @@ class XimalayaApi(
         if (sawPreview || optBooleanLenientOrNull(info, "isAuthorized") == false) {
             throw ApiException(
                 if (cookieProvider().isNullOrBlank()) {
-                    "这一集是付费/VIP 内容，先去「我的」扫码登录再试"
+                    "这一集是付费/VIP 内容，先去「我的」登录再试"
                 } else {
                     "这一集只能试听，当前账号未购买或 VIP 未覆盖这一集"
                 },
@@ -857,7 +857,7 @@ class XimalayaApi(
             referer = "$BASE/my/history",
         )
         if (optBooleanLenient(json, "isNeedLogin", false)) {
-            throw ApiException("登录已失效。去「我的」重新扫码登录", 401)
+            throw ApiException("登录已失效。去「我的」重新登录", 401)
         }
         checkRet(json, "同步收听历史")
         val data = json.optJSONObject("data")
@@ -943,7 +943,7 @@ class XimalayaApi(
     suspend fun reportCloudProgress(item: com.lin.xmly.data.PendingCloudProgress) {
         val cookie = requireCookie("同步播放进度")
         val context = historyContext(cookie, deviceIdProvider())
-            ?: throw ApiException("登录信息不完整，无法同步进度，请重新扫码登录", 401)
+            ?: throw ApiException("登录信息不完整，无法同步进度，请重新登录", 401)
         if (item.albumId <= 0) {
             throw ApiException("这集缺少专辑信息，无法同步进度", 400)
         }
@@ -1199,7 +1199,7 @@ class XimalayaApi(
 
     private fun requireCookie(action: String): String =
         cookieProvider()?.takeIf { it.isNotBlank() }
-            ?: throw ApiException("先扫码登录，才能$action", 401)
+            ?: throw ApiException("先登录，才能$action", 401)
 
     private fun checkRet(json: JSONObject, action: String) {
         if (!json.has("ret")) {
@@ -1212,7 +1212,7 @@ class XimalayaApi(
     private fun humanError(ret: Int, msg: String, action: String): ApiException {
         val text = when {
             ret == 401 || msg.contains("未登录") || msg.contains("need login", true) ->
-                "登录已失效。去「我的」重新扫码登录"
+                "登录已失效。去「我的」重新登录"
             ret == 924 || msg.contains("下架") -> "这个内容已下架，换一个试试"
             ret == 927 || msg.contains("地区") || msg.contains("版权方") ->
                 "这个内容在当前地区暂时不能播放"
@@ -1282,7 +1282,7 @@ class XimalayaApi(
             if (code !in 200..299) {
                 throw ApiException(
                     when (code) {
-                        401, 403 -> "登录已失效或被平台风控。重新扫码登录后再试"
+                        401, 403 -> "登录已失效或被平台风控。重新登录后再试"
                         404, 405 -> "平台${action}接口已变更，暂时不能${action}"
                         429 -> "请求太频繁，被平台限流了。稍后再试"
                         else -> "${action}失败（HTTP $code），稍后再试"
@@ -1294,9 +1294,9 @@ class XimalayaApi(
         } catch (e: CancellationException) {
             throw e
         } catch (e: SocketTimeoutException) {
-            throw ApiException("网络超时，${action}稍后重试")
+            throw ApiException("网络超时，${action}稍后重试", cause = e)
         } catch (e: UnknownHostException) {
-            throw ApiException("网络连接失败，${action}稍后重试")
+            throw ApiException("网络连接失败，${action}稍后重试", cause = e)
         } finally {
             conn.disconnect()
         }
@@ -1352,7 +1352,7 @@ class XimalayaApi(
             if (code !in 200..399 || (code in 300..399 && followRedirects)) {
                 throw ApiException(
                     when (code) {
-                        401, 403 -> "登录已失效或被平台风控。重新扫码登录后再试"
+                        401, 403 -> "登录已失效或被平台风控。重新登录后再试"
                         404 -> "内容不存在或已下架"
                         429 -> "请求太频繁，被平台限流了。稍后再试"
                         else -> "网络请求失败（HTTP $code），稍后再试"
@@ -1368,16 +1368,16 @@ class XimalayaApi(
             throw e
         } catch (e: SocketTimeoutException) {
             DiagnosticsLog.recordError("网络", "请求超时")
-            throw ApiException("网络超时，检查网络后重试")
+            throw ApiException("网络超时，检查网络后重试", cause = e)
         } catch (e: UnknownHostException) {
             DiagnosticsLog.recordError("网络", "DNS 解析失败")
-            throw ApiException("连不上喜马拉雅，检查网络后重试")
+            throw ApiException("连不上喜马拉雅，检查网络后重试", cause = e)
         } catch (e: ApiException) {
             DiagnosticsLog.recordError("接口", e.message)
             throw e
         } catch (e: Exception) {
             DiagnosticsLog.recordError("网络", e)
-            throw ApiException("网络请求失败，检查网络后重试")
+            throw ApiException("网络请求失败，检查网络后重试", cause = e)
         } finally {
             conn.disconnect()
         }

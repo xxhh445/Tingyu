@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import com.lin.xmly.data.PlaybackPrefs
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -110,6 +111,8 @@ fun SettingsScreen(
 ) {
     val sizes = rememberTranscriptSizes()
     var showSizes by remember { mutableStateOf(false) }
+    val playbackContext = LocalContext.current.applicationContext
+    var rewind by remember { mutableStateOf(PlaybackPrefs.smartRewind(playbackContext)) }
     var manage by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     val scroll = rememberScrollState()
     var storage by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
@@ -139,6 +142,10 @@ fun SettingsScreen(
                 SettingsDivider()
                 SwitchSetting("通知时继续播放", "普通通知只降低音量，来电仍暂停",
                     duckNotifications, onDuckNotifications)
+                SettingsDivider()
+                SwitchSetting("智能回听", "暂停满 1 分钟、10 分钟或 1 小时，续播时分别回退 5、10 或 15 秒",
+                    rewind, { rewind = it; PlaybackPrefs.setSmartRewind(playbackContext, it) })
+
             }
             SettingsGroup("外观与阅读") {
                 ChoiceSetting("主题模式", themeMode, themeOptions, onThemeMode)

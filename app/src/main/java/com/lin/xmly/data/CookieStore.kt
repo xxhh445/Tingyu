@@ -3,7 +3,7 @@ package com.lin.xmly.data
 import android.content.Context
 import android.content.SharedPreferences
 
-/** 登录 Cookie 只存本机。扫码登录为主，粘贴 Cookie 为备用。 */
+/** 官网、扫码与手动登录共用本机账号存储。 */
 class CookieStore(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("xmly_account", Context.MODE_PRIVATE)

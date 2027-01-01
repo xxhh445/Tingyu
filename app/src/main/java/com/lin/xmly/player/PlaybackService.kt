@@ -11,6 +11,7 @@ import androidx.media3.common.Player
 import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -79,6 +80,8 @@ class PlaybackService : MediaSessionService() {
     }
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var advancing = false
+    private var pausedAt: Long? = null
+    private var playbackGeneration = 0L
     /** 切集进行中又收到通知/耳机切集：累积 delta 不丢弃，完成后执行。 */
     private var pendingDelta = 0
     private var pendingAutoAdvance = false
@@ -92,11 +95,12 @@ class PlaybackService : MediaSessionService() {
     /** 等真起播才记历史的集，快速连点切集不污染历史顺序。 */
     private var pendingHistoryRecord: Triple<Track, String, String?>? = null
     private val handler = Handler(Looper.getMainLooper())
+    private val playbackSettings by lazy { SettingsStore(this) }
 
     // 进度保存不能只靠 Activity 的 PlayerController ticker：界面被系统
     // 回收/划掉后后台还在播时没人存断点，覆盖更新杀进程后进度回退到
     // 界面最后一次存的位置（2026-12-26 lin 反馈更新后进度没同步）。
-    // 服务自己每 5 秒存一次，暂停/销毁时同步落盘。
+    // 前台或文稿跟随时每 5 秒保存，普通后台播放每 10 秒保存。暂停和销毁仍同步落盘。
     private val saveProgress = object : Runnable {
         override fun run() {
             // 只在真播放时周期存；暂停态反复 record 会把 updatedAt
@@ -106,7 +110,7 @@ class PlaybackService : MediaSessionService() {
             if (exoPlayer?.isPlaying == true) {
                 persistPosition(durable = false)
                 checkSkipOutro()
-                handler.postDelayed(this, 5_000)
+                if (exoPlayer?.isPlaying == true) startProgressSaver()
             }
         }
     }
@@ -119,7 +123,7 @@ class PlaybackService : MediaSessionService() {
         // 每本专辑独立片尾：按当前集 albumId 取（extras 起播时写入）
         val albumId = player.currentMediaItem?.mediaMetadata?.extras
             ?.getLong("albumId", 0L) ?: 0L
-        val skipSec = SettingsStore(this).albumSkip(albumId).outroSec
+        val skipSec = playbackSettings.albumSkip(albumId).outroSec
         if (shouldSkipOutro(
                 player.currentPosition.coerceAtLeast(0),
                 if (player.duration > 0) player.duration else 0,
@@ -128,14 +132,22 @@ class PlaybackService : MediaSessionService() {
         ) {
             outroSkippedTrackId = trackId
             persistPosition(durable = true)
-            val bridge = PlayerQueueBridge.onNext
-            if (bridge != null) bridge() else advanceFromSnapshot(1, autoAdvance = true)
+            finishEpisode(trackId)
         }
     }
 
     private fun startProgressSaver() {
+        val player = exoPlayer ?: return
+        val item = player.currentMediaItem
+        val album = item?.mediaMetadata?.extras?.getLong("albumId") ?: 0L
+        val outro = if (outroSkippedTrackId != null && item?.mediaId == outroSkippedTrackId.toString()) 0
+            else playbackSettings.albumSkip(album).outroSec
+        val delayMs = ListeningPolicy.checkpointDelay(
+            PlayerQueueBridge.uiVisible?.invoke() == true, TranscriptStore.followingPlayback(),
+            player.currentPosition, player.duration, outro, player.playbackParameters.speed,
+        )
         handler.removeCallbacks(saveProgress)
-        handler.postDelayed(saveProgress, 5_000)
+        handler.postDelayed(saveProgress, delayMs)
     }
 
     private fun stopProgressSaver() {
@@ -145,26 +157,34 @@ class PlaybackService : MediaSessionService() {
     // 睡眠定时截止时间持久化在 PlaybackPrefs：UI 销毁/进程重启后
     // 服务到点照样暂停。启动、起播、用户点播放时都检查一遍并
     // 重新排程，避免只靠 UI 的协程（UI 没了就没人暂停）。
-    private val sleepPause = Runnable {
-        val player = exoPlayer ?: return@Runnable
-        if (PlaybackPrefs.sleepExpired(
-                PlaybackPrefs.loadSleepEndsAtMs(this),
-                System.currentTimeMillis(),
-            )
-        ) {
-            PlaybackPrefs.saveSleepEndsAtMs(this, 0L)
-            if (player.isPlaying || player.playWhenReady) {
-                player.pause()
-                persistPosition(durable = true)
+    private fun finishEpisode(trackId: Long) {
+        val count = PlaybackPrefs.sleepEpisodes(this)
+        if (count > 0) {
+            PlaybackPrefs.saveSleepEpisodes(this, count - 1)
+            PlayerQueueBridge.onEpisodeCount?.invoke(count - 1)
+            if (count == 1) {
+                pauseForSleep()
+                return
             }
+        } else if (PlaybackPrefs.sleepExpired(PlaybackPrefs.loadSleepEndsAtMs(this), System.currentTimeMillis())) {
+            checkSleepDeadline()
+            return
         }
+        val advance = PlayerQueueBridge.onAutoAdvance
+        if (advance != null) advance(trackId) else advanceFromSnapshot(1, autoAdvance = true)
     }
 
-    /**
-     * 检查睡眠截止：未到期排程到点暂停；已到期且正在播（UI 死后
-     * 没人暂停）立刻暂停；已到期且没在播是过期残留，清掉。
-     * fromUserPlay=true 是用户刚按了播放：过期定时不拦这次播放。
-     */
+    private fun pauseForSleep() {
+        playbackGeneration++
+        pendingDelta = 0
+        pendingAutoAdvance = false
+        exoPlayer?.pause()
+        persistPosition(durable = true)
+        PlayerQueueBridge.onTimerStopped?.invoke()
+    }
+
+    private val sleepPause = Runnable { checkSleepDeadline() }
+
     private fun checkSleepDeadline(fromUserPlay: Boolean = false) {
         val endsAt = PlaybackPrefs.loadSleepEndsAtMs(this)
         handler.removeCallbacks(sleepPause)
@@ -175,11 +195,7 @@ class PlaybackService : MediaSessionService() {
             return
         }
         PlaybackPrefs.saveSleepEndsAtMs(this, 0L)
-        val player = exoPlayer ?: return
-        if (!fromUserPlay && (player.isPlaying || player.playWhenReady)) {
-            player.pause()
-            persistPosition(durable = true)
-        }
+        if (!fromUserPlay) pauseForSleep()
     }
 
     private fun persistPosition(durable: Boolean) {
@@ -231,6 +247,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        PlayerQueueBridge.rescheduleSleep = { checkSleepDeadline() }
         // 通知/超级岛切集在 UI 不在时走服务兜底（桥优先）。
         PlayerQueueBridge.onNextFallback = { advanceFromSnapshot(1, autoAdvance = false) }
         PlayerQueueBridge.onPrevFallback = { advanceFromSnapshot(-1, autoAdvance = false) }
@@ -245,6 +262,7 @@ class PlaybackService : MediaSessionService() {
         }
         setMediaNotificationProvider(HyperOsMediaNotificationProvider(this))
         val exoPlayer = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(this).setLoadErrorHandlingPolicy(PlaybackLoadPolicy(this)))
             .setHandleAudioBecomingNoisy(true)
             .setAudioAttributes(
                 playbackAttributes(SettingsStore(this).duckNotifications),
@@ -268,14 +286,35 @@ class PlaybackService : MediaSessionService() {
         // 倍速冷启动恢复，服务先起播时也不是 1.0。
         exoPlayer.setPlaybackSpeed(PlaybackPrefs.loadSpeed(this))
         exoPlayer.addListener(object : Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                val since = pausedAt
+                pausedAt = null
+                if (exoPlayer.playbackState != Player.STATE_READY) return
+                if (!playWhenReady) {
+                    pausedAt = now
+                } else if (since != null && PlaybackPrefs.smartRewind(this@PlaybackService)) {
+                    val album = exoPlayer.currentMediaItem?.mediaMetadata?.extras?.getLong("albumId") ?: 0L
+                    val intro = SettingsStore(this@PlaybackService).albumSkip(album).introSec * 1000L
+                    ListeningPolicy.rewindTarget(exoPlayer.currentPosition, now - since, intro)
+                        ?.let { exoPlayer.seekTo(it) }
+                }
+            }
+
             override fun onPositionDiscontinuity(
                 oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int,
             ) {
                 if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+                pausedAt = null
                 val id = newPosition.mediaItem?.mediaId?.toLongOrNull() ?: return
                 // A seek back into the episode invalidates a pending outro skip.
                 if (id == outroSkippedTrackId) outroSkippedTrackId = null
                 TranscriptStore.playbackProgress(id, newPosition.positionMs, seek = true)
+                if (exoPlayer.isPlaying) startProgressSaver()
+            }
+
+            override fun onPlaybackParametersChanged(playbackParameters: androidx.media3.common.PlaybackParameters) {
+                if (exoPlayer.isPlaying) startProgressSaver()
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying) {
@@ -299,6 +338,7 @@ class PlaybackService : MediaSessionService() {
                 }
             }
             override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+                pausedAt = null
                 val id = mediaItem?.mediaId?.toLongOrNull()
                 downloadStore.playbackChanged(id)
                 val skipped = outroSkippedTrackId
@@ -323,17 +363,11 @@ class PlaybackService : MediaSessionService() {
                 if (state == Player.STATE_ENDED) {
                     stopProgressSaver()
                     persistPosition(durable = true)
-                    exoPlayer.currentMediaItem?.mediaId?.toLongOrNull()?.let { id ->
-                        downloadStore.playbackChanged(null)
-                        if (outroSkippedTrackId == id) outroSkippedTrackId = null
-                        downloadStore.listenedToEnd(id)
-                    }
-                    // UI 还在时 PlayerController 监听器接下一集；UI 已被
-                    // 回收/划掉时桥为空，服务按落盘队列快照自己接，
-                    // 否则后台播完一集就停（「无法下一曲」）。
-                    if (PlayerQueueBridge.onNext == null) {
-                        advanceFromSnapshot(delta = 1, autoAdvance = true)
-                    }
+                    val id = exoPlayer.currentMediaItem?.mediaId?.toLongOrNull() ?: return
+                    downloadStore.playbackChanged(null)
+                    downloadStore.listenedToEnd(id)
+                    if (outroSkippedTrackId != id) finishEpisode(id)
+                    outroSkippedTrackId = null
                 }
             }
             override fun onPlayerError(error: PlaybackException) {
@@ -478,6 +512,7 @@ class PlaybackService : MediaSessionService() {
         val track = snap.tracks[index]
         val resume = player.currentPosition.coerceAtLeast(0)
         advancing = true
+        val generation = playbackGeneration
         serviceScope.launch {
             try {
                 val settings = SettingsStore(this@PlaybackService)
@@ -487,16 +522,16 @@ class PlaybackService : MediaSessionService() {
                     qualityProvider = { settings.quality },
                 )
                 val url = try {
-                    if (deleteLocalCache) api.resolvePlayUrl(track)
+                    if (deleteLocalCache) resolveForPlayback { api.resolvePlayUrl(track) }
                     else downloadStore.localUri(track.id)
                         ?.takeIf { downloadStore.cachedQuality(track.id) == settings.quality }
-                        ?: api.resolvePlayUrl(track)
+                        ?: resolveForPlayback { api.resolvePlayUrl(track) }
                 } catch (_: Exception) {
                     player.playWhenReady = false
                     revertSnapshotIfBad(track.id)
                     return@launch
                 }
-                playResolvedTrack(snap, index, track, url, resume)
+                if (playbackGeneration == generation) playResolvedTrack(snap, index, track, url, resume)
             } finally {
                 advancing = false
                 consumePendingDelta()
@@ -542,7 +577,7 @@ class PlaybackService : MediaSessionService() {
             SettingsStore(this).albumSkip(track.albumId).introSec,
         )
         player.setMediaItem(item, startMs)
-        player.setPlaybackSpeed(PlaybackPrefs.loadSpeed(this))
+        player.setPlaybackSpeed(PlaybackPrefs.loadSpeed(this, track.albumId))
         player.prepare()
         player.play()
         checkSleepDeadline()
@@ -582,6 +617,7 @@ class PlaybackService : MediaSessionService() {
             .takeIf { it >= 0 } ?: snap.index
         if (snapshotBeforeAdvance == null) snapshotBeforeAdvance = snap
         advancing = true
+        val generation = playbackGeneration
         serviceScope.launch {
             var handedOff = false
             try {
@@ -628,7 +664,7 @@ class PlaybackService : MediaSessionService() {
                 val url = try {
                     val local = downloadStore.localUri(track.id)
                     when {
-                        local == null -> api.resolvePlayUrl(track)
+                        local == null -> resolveForPlayback { api.resolvePlayUrl(track) }
                         downloadStore.cachedQuality(track.id) == settings.quality -> local
                         else -> try {
                             api.resolvePlayUrl(track)
@@ -637,6 +673,7 @@ class PlaybackService : MediaSessionService() {
                         }
                     }
                 } catch (e: Exception) {
+                    if (playbackGeneration != generation) return@launch
                     if (autoAdvance && skipsLeft > 0 &&
                         PlayerController.isPerTrackBlock(e.message.orEmpty())
                     ) {
@@ -657,7 +694,7 @@ class PlaybackService : MediaSessionService() {
                 serviceAutoSkipRemaining = if (autoAdvance) skipsLeft else 0
                 val resume = if (delta > 0 && autoAdvance) 0L
                     else historyStore.positionFor(track.id)
-                playResolvedTrack(snap, target, track, url, resume)
+                if (playbackGeneration == generation) playResolvedTrack(snap, target, track, url, resume)
             } finally {
                 if (!handedOff) {
                     advancing = false
@@ -677,6 +714,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        PlayerQueueBridge.rescheduleSleep = null
         PlayerQueueBridge.applyNotificationFocus = null
         PlayerQueueBridge.applyAudioEffect = null
         audioEffects?.release()
@@ -705,6 +743,11 @@ internal fun accumulateDelta(current: Int, delta: Int): Int =
 
 /** UI 队列与播放服务的桥：系统媒体控件切集时回调 PlayerController。 */
 object PlayerQueueBridge {
+    @Volatile var uiVisible: (() -> Boolean)? = null
+    @Volatile var onAutoAdvance: ((Long) -> Unit)? = null
+    @Volatile var onEpisodeCount: ((Int) -> Unit)? = null
+    @Volatile var onTimerStopped: (() -> Unit)? = null
+    @Volatile var rescheduleSleep: (() -> Unit)? = null
     @Volatile var onNext: (() -> Unit)? = null
     @Volatile var onPrev: (() -> Unit)? = null
     @Volatile var canNext: (() -> Boolean)? = null

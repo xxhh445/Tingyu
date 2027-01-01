@@ -140,7 +140,7 @@ internal suspend fun transcribe(
                     Recognizer(native, 16000f).use { recognizer ->
                         recognizer.setWords(true)
                         if (preview) recognizer.setPartialWords(true)
-                        decodeWindow(source, format, from, until, ::checkActive) { time, samples ->
+                        decodeWindow(source, format, from, until, ::checkActive) { time, samples, count ->
                             if (!unknown && seekGeneration() != seek && requested() != target &&
                                 (nextBlock(requested(), draft.duration, draft.blocks.keys) != start ||
                                     requested() in start until stop && kotlin.math.abs(requested() - target) >= 5000)) {
@@ -148,8 +148,8 @@ internal suspend fun transcribe(
                                 return@decodeWindow false
                             }
                             if (origin < 0) origin = time
-                            decodedUntil = time + samples.size / 16
-                            if (recognizer.acceptWaveForm(samples, samples.size)) {
+                            decodedUntil = time + count / 16
+                            if (recognizer.acceptWaveForm(samples, count)) {
                                 readResult(recognizer.result, "result", paragraphs)
                                 publish()
                                 lastPreview = time
@@ -268,7 +268,7 @@ private suspend fun install(
 
 private fun decodeWindow(
     source: MediaExtractor, format: MediaFormat, from: Long, until: Long,
-    checkActive: () -> Unit, accept: (Long, ShortArray) -> Boolean,
+    checkActive: () -> Unit, accept: (Long, ShortArray, Int) -> Boolean,
 ) {
     val codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
     try {
@@ -309,12 +309,13 @@ private fun decodeWindow(
                     val data = codec.getOutputBuffer(out)!!.order(ByteOrder.nativeOrder())
                     data.position(info.offset)
                     data.limit(info.offset + info.size)
-                    val samples = converter.convert(data.asShortBuffer())
+                    val count = converter.convertBlock(data.asShortBuffer())
                     val time = info.presentationTimeUs / 1000
-                    val offset = ((from - time) * 16).coerceIn(0L, samples.size.toLong()).toInt()
-                    if (offset < samples.size) {
-                        val pcm = if (offset == 0) samples else samples.copyOfRange(offset, samples.size)
-                        if (!accept(maxOf(time, from), pcm)) return
+                    val offset = ((from - time) * 16).coerceIn(0L, count.toLong()).toInt()
+                    if (offset < count) {
+                        val pcm = converter.output
+                        if (offset > 0) pcm.copyInto(pcm, 0, offset, count)
+                        if (!accept(maxOf(time, from), pcm, count - offset)) return
                     }
                 }
             } finally {

@@ -36,6 +36,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lin.xmly.data.SettingsStore
+import com.lin.xmly.data.PlaybackPrefs
+import com.lin.xmly.player.ListeningPolicy
+import java.util.Calendar
 import com.lin.xmly.player.PlayerController
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.icon.MiuixIcons
@@ -131,17 +134,16 @@ internal fun TransportKeys(player: PlayerController, modifier: Modifier = Modifi
 }
 
 @Composable
-internal fun PlayerShortcuts(player: PlayerController, onAlbum: (() -> Unit)?, onComments: (() -> Unit)?) {
+internal fun PlayerShortcuts(player: PlayerController, onAlbum: (() -> Unit)?, onComments: (() -> Unit)?, onPanel: (ToolPanel) -> Unit) {
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp)
         .background(XmlyColors.Card.copy(alpha = 0.58f), RoundedCornerShape(24.dp))
         .padding(vertical = 3.dp), horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically) {
         if (onAlbum != null) Shortcut("列表", MiuixIcons.Regular.Playlist, click = onAlbum)
-        Shortcut("倍速", value = "${player.speed}×", active = player.speed != 1f) { player.cycleSpeed() }
-        val timing = player.sleepTimerMinutes > 0
-        Shortcut("定时", MiuixIcons.Regular.Timer,
-            value = if (timing) formatMs(player.sleepRemainingMs) else null,
-            active = timing) { player.cycleSleepTimer() }
+        Shortcut("倍速", value = "${player.speed}×", active = player.speed != 1f) { onPanel(ToolPanel.Speed) }
+        val timer = player.timerLabel()
+        Shortcut("定时", MiuixIcons.Regular.Timer, value = timer,
+            active = timer != null) { onPanel(ToolPanel.Timer) }
         if (onComments != null) Shortcut("评论", MiuixIcons.Regular.Messages, click = onComments)
     }
 }
@@ -188,7 +190,95 @@ internal fun PageIndicator(pages: PagerState, onPage: (Int) -> Unit) {
     }
 }
 
-internal enum class ToolPanel { More, Font }
+internal enum class ToolPanel(val title: String) {
+    More("更多操作"), Font("文稿字号"), Speed("播放倍速"), Timer("睡眠定时")
+}
+
+internal fun PlayerController.timerLabel(): String? = when {
+    sleepEpisodes == 1 -> "本集"
+    sleepEpisodes > 1 -> "余 ${sleepEpisodes} 集"
+    sleepRemainingMs >= 3_600_000L -> "${(sleepRemainingMs + 59_999) / 60_000}分"
+    sleepTimerMinutes > 0 -> formatMs(sleepRemainingMs)
+    else -> null
+}
+
+@Composable
+private fun OptionRow(labels: List<String>, selected: Int = -1, select: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        labels.forEachIndexed { index, label ->
+            val chosen = index == selected
+            Box(Modifier.weight(1f).heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(15.dp))
+                .background(if (chosen) XmlyColors.AccentDeep.copy(alpha = 0.14f) else XmlyColors.ChipBg)
+                .semantics { this.selected = chosen }
+                .pressClickable { select(index) }.padding(vertical = 10.dp),
+                contentAlignment = Alignment.Center) {
+                BasicText(label, style = XmlyType.Meta.copy(fontWeight = FontWeight.SemiBold,
+                    color = if (chosen) XmlyColors.AccentDeep else XmlyColors.TextPrimary))
+            }
+        }
+    }
+}
+
+@Composable
+private fun OptionHint(hint: String) {
+    BasicText(hint, Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        style = XmlyType.Meta.copy(color = XmlyColors.TextSecondary))
+}
+
+@Composable
+internal fun SpeedOptions(player: PlayerController, close: () -> Unit) {
+    OptionHint(if ((player.currentTrack?.albumId ?: 0) > 0) "自动记住这本专辑的倍速" else "设置默认播放倍速")
+    val speeds = PlaybackPrefs.SPEEDS
+    OptionRow(speeds.map { "${it}×" }, speeds.indexOf(player.speed)) {
+        player.selectSpeed(speeds[it])
+        close()
+    }
+}
+
+@Composable
+internal fun TimerOptions(player: PlayerController, close: () -> Unit) {
+    val context = LocalContext.current
+    var pickTime by remember { mutableStateOf(false) }
+    val durations = listOf(15, 30, 45, 60)
+    val counts = listOf(1, 2, 3, 5)
+    val summary = when {
+        player.sleepEpisodes > 0 -> "还剩 ${player.sleepEpisodes} 集，包含当前集"
+        player.sleepTimerMinutes > 0 -> "剩余 ${formatMs(player.sleepRemainingMs)}"
+        else -> "选择时长"
+    }
+    OptionHint(summary)
+    OptionRow(durations.map { "${it} 分钟" }) {
+        player.sleepAfterMinutes(durations[it])
+        close()
+    }
+    OptionHint("按集停止，包含当前集")
+    OptionRow(counts.map { if (it == 1) "听完本集" else "${it} 集" }, counts.indexOf(player.sleepEpisodes)) {
+        player.sleepAfterEpisodes(counts[it])
+        close()
+    }
+    SheetAction(MiuixIcons.Regular.Timer, "指定时刻停止") { pickTime = true }
+    if (player.timerLabel() != null) {
+        Box(Modifier.fillMaxWidth().height(48.dp).pressClickable {
+            player.sleepAfterMinutes(0)
+            close()
+        }, contentAlignment = Alignment.Center) {
+            BasicText("关闭定时", style = XmlyType.Body.copy(color = XmlyColors.AccentDeep))
+        }
+    }
+    if (pickTime) DisposableEffect(context) {
+        val initial = Calendar.getInstance().apply { add(Calendar.MINUTE, 30) }
+        val dialog = android.app.TimePickerDialog(context, { _, hour, minute ->
+            player.sleepAt(ListeningPolicy.nextClockTime(Calendar.getInstance(), hour, minute))
+            close()
+        }, initial.get(Calendar.HOUR_OF_DAY), initial.get(Calendar.MINUTE), true)
+        dialog.setTitle("指定时刻停止 · 已过的时间按明天计算")
+        dialog.setOnDismissListener { pickTime = false }
+        dialog.show()
+        onDispose { dialog.dismiss() }
+    }
+}
 
 @Composable
 internal fun PlayerSheet(panel: ToolPanel, visible: Boolean, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
@@ -210,7 +300,7 @@ internal fun PlayerSheet(panel: ToolPanel, visible: Boolean, onDismiss: () -> Un
                     .clip(CircleShape).background(XmlyColors.TextTertiary.copy(alpha = 0.4f)))
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(52.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    BasicText(if (panel == ToolPanel.Font) "文稿字号" else "更多操作", Modifier.weight(1f),
+                    BasicText(panel.title, Modifier.weight(1f),
                         style = XmlyType.Title.copy(color = XmlyColors.TextPrimary))
                     BasicText("完成", Modifier.clickable(onClick = onDismiss).padding(vertical = 12.dp),
                         style = XmlyType.BodyRegular.copy(color = XmlyColors.AccentDeep))

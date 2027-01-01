@@ -1,5 +1,7 @@
 package com.lin.xmly.data
 
+import com.lin.xmly.player.ListeningPolicy
+
 import android.content.Context
 import com.lin.xmly.api.Track
 import org.json.JSONArray
@@ -197,6 +199,8 @@ object PlaybackPrefs {
     private const val PREFS = "xmly_playback_prefs"
     private const val KEY_SPEED = "speed"
     private const val KEY_SLEEP_ENDS_AT = "sleep_ends_at_ms"
+    private const val KEY_EPISODES = "sleep_episodes"
+    private const val KEY_REWIND = "smart_rewind"
 
     val SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
@@ -204,14 +208,29 @@ object PlaybackPrefs {
     fun normalizeSpeed(speed: Float): Float =
         SPEEDS.firstOrNull { kotlin.math.abs(it - speed) < 0.01f } ?: 1.0f
 
-    fun loadSpeed(context: Context): Float = normalizeSpeed(
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getFloat(KEY_SPEED, 1.0f)
-    )
+    fun loadSpeed(context: Context, albumId: Long = 0): Float {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return normalizeSpeed(prefs.getFloat(ListeningPolicy.speedKey(albumId), prefs.getFloat(KEY_SPEED, 1f)))
+    }
 
-    fun saveSpeed(context: Context, speed: Float) {
+    fun saveSpeed(context: Context, speed: Float, albumId: Long = 0) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putFloat(KEY_SPEED, normalizeSpeed(speed)).apply()
+            .edit().putFloat(ListeningPolicy.speedKey(albumId), normalizeSpeed(speed)).apply()
+    }
+
+    fun smartRewind(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_REWIND, true)
+
+    fun setSmartRewind(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_REWIND, enabled).apply()
+    }
+
+    fun sleepEpisodes(context: Context): Int =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_EPISODES, 0).coerceIn(0, 99)
+
+    fun saveSleepEpisodes(context: Context, count: Int) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().remove(KEY_SLEEP_ENDS_AT).putInt(KEY_EPISODES, count.coerceIn(0, 99)).commit()
     }
 
     /** 睡眠截止时间（epoch ms），0=未设定。 */
@@ -222,7 +241,7 @@ object PlaybackPrefs {
     /** commit 落盘：设定后立刻杀进程也不能丢，服务重启要接着执行。 */
     fun saveSleepEndsAtMs(context: Context, endsAtMs: Long) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putLong(KEY_SLEEP_ENDS_AT, endsAtMs).commit()
+            .edit().remove(KEY_EPISODES).putLong(KEY_SLEEP_ENDS_AT, endsAtMs).commit()
     }
 
     /** 截止时间是否已到（0=未设定，不算到期）。 */

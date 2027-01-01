@@ -5,6 +5,59 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TranscriptTest {
+    @Test fun conversionMatchesWeightedReferenceAcrossVariableCodecBuffers() {
+        val random = java.util.Random(315)
+        for (rate in listOf(8000, 16000, 22050, 32000, 44100, 48000)) {
+            for (channels in listOf(1, 2, 6)) {
+                val converter = Mono16k(rate, channels)
+                var remaining = rate
+                var sum = 0L
+                repeat(30) {
+                    val samples = ShortArray((1 + random.nextInt(800)) * channels) { random.nextInt().toShort() }
+                    val expected = mutableListOf<Short>()
+                    for (i in samples.indices step channels) {
+                        var mixed = 0
+                        repeat(channels) { mixed += samples[i + it] }
+                        var weight = 16000
+                        while (weight > 0) {
+                            val used = minOf(weight, remaining)
+                            sum += used.toLong() * mixed
+                            weight -= used
+                            remaining -= used
+                            if (remaining == 0) {
+                                expected.add((sum / rate / channels).toShort())
+                                remaining = rate
+                                sum = 0
+                            }
+                        }
+                    }
+                    val count = converter.convertBlock(ShortBuffer.wrap(samples))
+                    assertArrayEquals(expected.toShortArray(), converter.output.copyOf(count))
+                }
+            }
+        }
+    }
+
+    @Test fun reusesOutputForSmallerFramesAndKeepsOwnedCopiesStable() {
+        val converter = Mono16k(16000, 1)
+        val original = shortArrayOf(1, 2, 3, 4)
+        val saved = converter.convert(ShortBuffer.wrap(original))
+        val buffer = converter.output
+        assertEquals(2, converter.convertBlock(ShortBuffer.wrap(shortArrayOf(9, 8))))
+        assertSame(buffer, converter.output)
+        assertArrayEquals(original, saved)
+        assertEquals(0, converter.convertBlock(ShortBuffer.allocate(0)))
+    }
+
+    @Test fun liveSpeechCanAppendOrFillAnEarlierGapWithoutReorderingTies() {
+        val saved = listOf(Paragraph(20, 28, "甲"), Paragraph(50, 60, "乙"))
+        assertSame(saved, saved.withPreview(emptyList()))
+        for (times in listOf(listOf(0, 10), listOf(60, 70), listOf(20, 32, 40, 50))) {
+            val live = times.map { Paragraph(it.toLong(), it + 6L, "新") }
+            assertEquals((saved + live).sortedBy { it.start }, saved.withPreview(live))
+        }
+    }
+
     @Test fun boundariesAndSilentGaps() {
         val rows = listOf(Paragraph(100, 400, "一"), Paragraph(600, 800, "二"))
         assertEquals(listOf(-1,0,0,-1,-1,1,-1), listOf(0L,100,399,400,599,600,800).map(rows::atPosition))

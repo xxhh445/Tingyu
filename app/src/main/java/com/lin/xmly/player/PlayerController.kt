@@ -48,13 +48,17 @@ class PlayerController(context: Context, connectService: Boolean = true) {
     var positionMs by mutableLongStateOf(0L); private set
     var durationMs by mutableLongStateOf(0L); private set
     var speed by mutableFloatStateOf(1.0f); private set
+    var sleepEpisodes by mutableIntStateOf(0); private set
     var sleepTimerMinutes by mutableIntStateOf(0); private set
     /** 睡眠定时剩余毫秒；播放页据此显示倒计时，而不是只显示设定档位。 */
     var sleepRemainingMs by mutableLongStateOf(0L); private set
     /** 正在解析播放地址/等待服务连接；此时点播放只翻转意图，不重启解析。 */
     var isResolving by mutableStateOf(false); private set
+    var recoveryMessage by mutableStateOf<String?>(null); private set
+    var artworkRetry by mutableIntStateOf(0); private set
 
     private var controller: MediaController? = null
+    private var connecting = false
     private var queue: List<Track> = emptyList()
     var queueIndex by mutableIntStateOf(-1); private set
     var queueSize by mutableIntStateOf(0); private set
@@ -130,20 +134,28 @@ class PlayerController(context: Context, connectService: Boolean = true) {
 
     init {
         // 倍速冷启动恢复：旧版每次重开回到 1.0，用户每集都要重设。
-        speed = PlaybackPrefs.loadSpeed(appContext)
+        restoreSnapshot()
+        speed = PlaybackPrefs.loadSpeed(appContext, currentTrack?.albumId ?: 0)
         // 睡眠定时截止时间持久化恢复：UI 重建后倒计时接着走，
         // 到点暂停另有 PlaybackService 兜底（UI 销毁也生效）。
         restoreSleepTimer()
         // 通知/超级岛的上一集下一集经桥回调到队列（服务里只有单集 MediaItem，
         // 不接的话系统按钮点了没反应）。
         PlayerQueueBridge.onNext = { playNext() }
+        PlayerQueueBridge.uiVisible = { uiActive.value }
+        PlayerQueueBridge.onAutoAdvance = { id ->
+            if (currentTrack?.id == id && !isResolving) playNext(autoAdvance = true)
+        }
+        PlayerQueueBridge.onEpisodeCount = { sleepEpisodes = it }
+        PlayerQueueBridge.onTimerStopped = { stopForSleep() }
         PlayerQueueBridge.onPrev = { playPrev() }
         PlayerQueueBridge.canNext = {
             hasNext || queueContextLoading || queueHasMore
         }
         PlayerQueueBridge.canPrev = { hasPrev || queueContextLoading }
-        restoreSnapshot()
-        if (connectService) connect()
+        // A queue snapshot alone doesn't need an ExoPlayer. Reattach immediately
+        // to a running service, otherwise connect in parallel with URL resolution.
+        if (PlayerQueueBridge.onNextFallback != null) connect()
         ticker = scope.launch {
             // No polling while stopped. The service owns periodic local and cloud saves.
             uiVisible.collectLatest { visible ->
@@ -165,7 +177,8 @@ class PlayerController(context: Context, connectService: Boolean = true) {
         }
     }
     private fun connect() {
-        if (released || !connectServiceEnabled || controller != null) return
+        if (released || !connectServiceEnabled || connecting || controller != null) return
+        connecting = true
         val token = SessionToken(
             appContext,
             ComponentName(appContext, PlaybackService::class.java),
@@ -191,6 +204,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
             })
             .buildAsync()
         future.addListener({
+            connecting = false
             if (released) {
                 runCatching { future.get().release() }
                 return@addListener
@@ -237,13 +251,14 @@ class PlayerController(context: Context, connectService: Boolean = true) {
                     override fun onPlaybackParametersChanged(
                         playbackParameters: androidx.media3.common.PlaybackParameters,
                     ) {
-                        speed = PlaybackPrefs.normalizeSpeed(playbackParameters.speed)
+                        if (isCurrentMedia() && !isResolving)
+                            speed = PlaybackPrefs.normalizeSpeed(playbackParameters.speed)
                     }
 
                     override fun onPlaybackStateChanged(state: Int) {
                         if (!isCurrentMedia()) return
                         if (c.duration > 0) durationMs = c.duration
-                        isLoading = state == Player.STATE_BUFFERING
+                        if (!isResolving) isLoading = state == Player.STATE_BUFFERING
                         if (state == Player.STATE_READY) {
                             errorMessage = null
                             localErrorRetryTrackId = null
@@ -255,7 +270,8 @@ class PlayerController(context: Context, connectService: Boolean = true) {
                         if (state == Player.STATE_ENDED) {
                             isPlaying = false
                             flushPosition()
-                            playNext(autoAdvance = true)
+                            // PlaybackService handles both natural ends and skipped outros.
+                            playWhenReady = false
                         }
                     }
 
@@ -488,7 +504,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
     private fun syncFromController(c: MediaController) {
         // 服务里有在播的集才以服务倍速为准；空服务是默认 1.0，
         // 不能把持久化恢复的倍速盖回去。
-        if (c.currentMediaItem != null) {
+        if (!isResolving && c.currentMediaItem != null) {
             speed = PlaybackPrefs.normalizeSpeed(c.playbackParameters.speed)
         }
         val item = c.currentMediaItem ?: return
@@ -757,6 +773,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
     }
 
     private fun fail(message: String) {
+        recoveryMessage = null
         DiagnosticsLog.recordError("播放", message)
         errorMessage = message
         onError?.invoke(message)
@@ -769,6 +786,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
         autoSkipRemaining: Int = 0,
     ) {
         val track = queue.getOrNull(index) ?: return
+        connect()
         currentAutoSkipRemaining = autoSkipRemaining
         // 新集还没真起播前不记历史，快速切走的中间集不污染顺序。
         pendingStartedTrack = null
@@ -787,6 +805,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
         }
         queueIndex = index
         currentTrack = track
+        speed = PlaybackPrefs.loadSpeed(appContext, track.albumId)
         // 播放列表跨专辑连播：专辑名/封面跟着曲目切，不能一直挂着
         // 队列入口那张专辑；曲目自带信息缺失时才用队列兜底值。
         track.albumTitle?.takeIf { it.isNotBlank() }?.let { currentAlbumTitle = it }
@@ -795,6 +814,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
         persistQueue()
         errorMessage = null
         isLoading = true
+        recoveryMessage = null
         isResolving = true
         isPlaying = false
         if (!preserveDesired) playWhenReady = true
@@ -824,9 +844,15 @@ class PlayerController(context: Context, connectService: Boolean = true) {
         playJob?.cancel()
         playJob = scope.launch {
             try {
-                val url = resolveUrl?.invoke(track)
-                    ?: throw IllegalStateException("播放地址解析未注入")
+                val url = appContext.resolveForPlayback(onRetry = { offline ->
+                    if (token == playToken) recoveryMessage =
+                        if (offline) "等待网络恢复，联网后继续播放" else "网络不稳定，正在重试…"
+                }) {
+                    resolveUrl?.invoke(track) ?: throw IllegalStateException("播放地址解析未注入")
+                }
                 if (token != playToken) return@launch
+                if (recoveryMessage != null) artworkRetry++
+                recoveryMessage = null
                 lastResolvedUrl = url
                 // 服务刚启动时 controller 可能还没连上，等它连上再播，
                 // 不把第一次点播直接报失败。
@@ -913,6 +939,10 @@ class PlayerController(context: Context, connectService: Boolean = true) {
     }
 
     fun toggle() {
+        if (recoveryMessage != null && playWhenReady) {
+            stopPendingPlayback()
+            return
+        }
         // 解析地址期间点按只翻转用户意图，不重启解析、不丢暂停操作。
         if (isResolving) {
             playWhenReady = !playWhenReady
@@ -1037,31 +1067,42 @@ class PlayerController(context: Context, connectService: Boolean = true) {
 
     fun cycleSpeed() {
         val speeds = PlaybackPrefs.SPEEDS
-        val next = speeds[(speeds.indexOf(speed) + 1).mod(speeds.size)]
-        speed = next
-        // 持久化：冷启动/服务重启恢复同一倍速，不用每集重设。
-        PlaybackPrefs.saveSpeed(appContext, next)
-        controller?.setPlaybackSpeed(next)
+        selectSpeed(speeds[(speeds.indexOf(speed) + 1).mod(speeds.size)])
     }
 
-    /** 睡眠定时：关→15→30→45→60→关，到点暂停。 */
+    fun selectSpeed(value: Float) {
+        speed = PlaybackPrefs.normalizeSpeed(value)
+        PlaybackPrefs.saveSpeed(appContext, speed, currentTrack?.albumId ?: 0)
+        if (!isResolving) controller?.setPlaybackSpeed(speed)
+    }
+
     fun cycleSleepTimer() {
         val options = listOf(0, 15, 30, 45, 60)
-        val next = options[(options.indexOf(sleepTimerMinutes) + 1).mod(options.size)]
-        sleepTimerMinutes = next
-        sleepJob?.cancel()
-        sleepEndsAtMs = if (next > 0) {
-            System.currentTimeMillis() + next * 60_000L
-        } else 0L
-        sleepRemainingMs = next * 60_000L
-        // 截止时间落盘：UI 销毁后 PlaybackService 到点照样暂停，
-        // 进程被杀重开也能接着倒计时。
-        PlaybackPrefs.saveSleepEndsAtMs(appContext, sleepEndsAtMs)
-        if (next > 0) scheduleSleepJob(next * 60_000L)
+        sleepAfterMinutes(options[(options.indexOf(sleepTimerMinutes) + 1).mod(options.size)])
     }
 
-    /** 冷启动恢复未到期的睡眠定时；已过期的清掉不误暂停。 */
+    fun sleepAfterMinutes(minutes: Int) {
+        sleepAt(if (minutes > 0) System.currentTimeMillis() + minutes * 60_000L else 0L)
+    }
+
+    fun sleepAt(deadlineMs: Long) {
+        PlaybackPrefs.saveSleepEndsAtMs(appContext, deadlineMs)
+        restoreSleepTimer()
+        PlayerQueueBridge.rescheduleSleep?.invoke()
+    }
+
+    fun sleepAfterEpisodes(count: Int) {
+        PlaybackPrefs.saveSleepEpisodes(appContext, count)
+        restoreSleepTimer()
+        PlayerQueueBridge.rescheduleSleep?.invoke()
+    }
+
     private fun restoreSleepTimer() {
+        sleepJob?.cancel()
+        sleepTimerMinutes = 0
+        sleepRemainingMs = 0L
+        sleepEndsAtMs = 0L
+        sleepEpisodes = PlaybackPrefs.sleepEpisodes(appContext)
         val endsAt = PlaybackPrefs.loadSleepEndsAtMs(appContext)
         if (endsAt <= 0) return
         val remaining = endsAt - System.currentTimeMillis()
@@ -1071,30 +1112,35 @@ class PlayerController(context: Context, connectService: Boolean = true) {
         }
         sleepEndsAtMs = endsAt
         sleepRemainingMs = remaining
-        // 显示剩余分钟（向上取整）；cycle 时 indexOf 找不到档位
-        // 会回到「关」，正好是取消定时的入口。
         sleepTimerMinutes = ((remaining + 59_999) / 60_000).toInt()
-        scheduleSleepJob(remaining)
+        sleepJob = scope.launch {
+            delay(remaining)
+            if (sleepEndsAtMs > System.currentTimeMillis()) {
+                restoreSleepTimer()
+                return@launch
+            }
+            PlaybackPrefs.saveSleepEndsAtMs(appContext, 0L)
+            stopForSleep()
+            PlayerQueueBridge.rescheduleSleep?.invoke()
+        }
     }
 
-    private fun scheduleSleepJob(delayMs: Long) {
-        sleepJob?.cancel()
-        sleepJob = scope.launch {
-            delay(delayMs)
-            controller?.let { c ->
-                if (c.currentMediaItem?.mediaId?.toLongOrNull() == currentTrack?.id) {
-                    positionMs = c.currentPosition.coerceAtLeast(0)
-                    c.pause()
-                }
-            }
-            playWhenReady = false
-            isPlaying = false
-            sleepTimerMinutes = 0
-            sleepEndsAtMs = 0L
-            sleepRemainingMs = 0L
-            PlaybackPrefs.saveSleepEndsAtMs(appContext, 0L)
-            flushPosition()
-        }
+    private fun stopForSleep() {
+        restoreSleepTimer()
+        stopPendingPlayback()
+    }
+
+    private fun stopPendingPlayback() {
+        recoveryMessage = null
+        clearPendingSkip()
+        flushPosition()
+        playToken++
+        playJob?.cancel()
+        isResolving = false
+        isLoading = false
+        playWhenReady = false
+        isPlaying = false
+        controller?.pause()
     }
 
     private fun humanPlaybackError(error: PlaybackException): String =
@@ -1122,6 +1168,10 @@ class PlayerController(context: Context, connectService: Boolean = true) {
         sleepJob?.cancel()
         reconnectJob?.cancel()
         PlayerQueueBridge.onNext = null
+        PlayerQueueBridge.uiVisible = null
+        PlayerQueueBridge.onAutoAdvance = null
+        PlayerQueueBridge.onEpisodeCount = null
+        PlayerQueueBridge.onTimerStopped = null
         PlayerQueueBridge.onPrev = null
         PlayerQueueBridge.canNext = null
         PlayerQueueBridge.canPrev = null
@@ -1157,7 +1207,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
             isStreamExpiredError(error.errorCode, httpStatusOf(error))
 
         internal fun isStreamExpiredError(errorCode: Int, httpStatus: Int?): Boolean =
-            errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+            (errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS && !ListeningPolicy.temporaryStatus(httpStatus)) ||
                 errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
                 httpStatus in listOf(401, 403, 404, 410)
 
@@ -1166,7 +1216,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
          * 仍失败、下架、格式不支持。网络类不在此列。
          */
         internal fun isPerTrackPlaybackError(error: PlaybackException): Boolean =
-            when (error.errorCode) {
+            !ListeningPolicy.temporaryStatus(httpStatusOf(error)) && when (error.errorCode) {
                 PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
                 PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
                 PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,

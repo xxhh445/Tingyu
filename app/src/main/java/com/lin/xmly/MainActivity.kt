@@ -76,6 +76,8 @@ import com.lin.xmly.ui.PlaybackDock
 import com.lin.xmly.ui.pressClickable
 import com.lin.xmly.ui.AddToPlaylistOverlay
 import com.lin.xmly.ui.MineScreen
+import com.lin.xmly.ui.OfficialLogin
+import com.lin.xmly.ui.WebLoginMethod
 import com.lin.xmly.ui.PlayerScreen
 import com.lin.xmly.ui.PlaylistDetailScreen
 import com.lin.xmly.ui.AboutScreen
@@ -120,6 +122,16 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        when {
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ->
+                com.lin.xmly.ui.trimCoverCache(0L)
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ->
+                com.lin.xmly.ui.trimCoverCache(12L * 1024 * 1024)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val settingsStore = SettingsStore(this)
@@ -158,17 +170,13 @@ class MainActivity : ComponentActivity() {
         }.getOrNull()
         val appVersionName = packageInfo?.versionName.orEmpty()
         val appVersionCode = packageInfo?.longVersionCode ?: 0L
-        val appUpdatedAt = packageInfo?.lastUpdateTime?.takeIf { it > 0 }?.let {
-            java.text.SimpleDateFormat("yyyy年M月d日 HH:mm", java.util.Locale.CHINA)
-                .format(java.util.Date(it))
-        }.orEmpty()
         // 启动上报：冷启动报一次匿名 install_id + 版本 + 机型统计使用人数，
         // 失败静默不打扰（LaunchReporter 内部吞错）。用进程级静态标记判重：
         // savedInstanceState 在进程被杀后恢复时非空、会漏报冷启动，
         // 静态标记随进程生灭，旋转/重建不重复、真冷启动必报。
         if (!launchReported) {
             launchReported = true
-            lifecycleScope.launch {
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                 LaunchReporter.report(
                     installId = settingsStore.feedbackInstallId,
                     versionName = appVersionName,
@@ -213,7 +221,9 @@ class MainActivity : ComponentActivity() {
         // 冷启动恢复态位置对齐历史断点（resumePositionFor 刚接好）。
         player.applyRestoredBreakpoint()
         player.onCachedFileError = { track -> downloadStore.delete(track.id) }
-        player.onReadingSeek = downloadStore.transcripts::prioritize
+        player.onReadingSeek = { id, ms ->
+            com.lin.xmly.transcript.TranscriptStore.playbackProgress(id, ms, seek = true)
+        }
         setContent {
             var themeMode by remember { mutableStateOf(themeStore.mode) }
             val dark = when (themeMode) {
@@ -242,7 +252,7 @@ class MainActivity : ComponentActivity() {
                     playlistStore = playlistStore,
                     appVersionName = appVersionName,
                     appVersionCode = appVersionCode,
-                    appUpdatedAt = appUpdatedAt)
+                    appUpdateTimeMs = packageInfo?.lastUpdateTime ?: 0L)
             }
         }
     }
@@ -320,6 +330,7 @@ internal fun AppRoot(
     appVersionName: String = "",
     appVersionCode: Long = 0,
     appUpdatedAt: String = "",
+    appUpdateTimeMs: Long = 0L,
 ) {
     val scope = rememberCoroutineScope()
     var route by remember { mutableStateOf<Route>(Route.Home) }
@@ -413,6 +424,7 @@ internal fun AppRoot(
     var qrSession by remember { mutableStateOf<QrLoginSession?>(null) }
     var qrMessage by remember { mutableStateOf<String?>(null) }
     var qrExpired by remember { mutableStateOf(false) }
+    var webLogin by remember { mutableStateOf<WebLoginMethod?>(null) }
     var cookieValidationGeneration by remember { mutableIntStateOf(0) }
     var detailPage by remember { mutableIntStateOf(1) }
     var canLoadMoreTracks by remember { mutableStateOf(false) }
@@ -436,7 +448,13 @@ internal fun AppRoot(
     var homeChannel by remember { mutableIntStateOf(0) }
     var manualUpdateCheck by remember { mutableIntStateOf(0) }
     // 播放列表（本机）：列表快照 + 加入弹层的目标曲目
-    var playlists by remember { mutableStateOf(playlistStore?.list() ?: emptyList()) }
+    var playlistRevision by remember { mutableIntStateOf(0) }
+    val playlists by remember(playlistStore) {
+        androidx.compose.runtime.derivedStateOf {
+            playlistRevision
+            playlistStore?.list().orEmpty()
+        }
+    }
     var addToPlaylistTrack by remember { mutableStateOf<Track?>(null) }
     var addToPlaylistAlbumTitle by remember { mutableStateOf<String?>(null) }
     var addToPlaylistCover by remember { mutableStateOf<String?>(null) }
@@ -540,9 +558,7 @@ internal fun AppRoot(
     var cloudWritebackEnabled by remember {
         mutableStateOf(settingsStore?.cloudProgressWritebackEnabled ?: true)
     }
-    var cloudWritebackStatus by remember {
-        mutableStateOf(progressWritebackStatusText(progressWriteback))
-    }
+    var cloudWritebackStatus by remember { mutableStateOf("") }
     fun refreshCloudWritebackStatus() {
         cloudWritebackStatus = if (cloudWritebackEnabled && !loggedIn) {
             "已打开，登录后播放进度会自动同步到官方"
@@ -783,7 +799,7 @@ internal fun AppRoot(
     }
 
     fun refreshPlaylists() {
-        playlists = playlistStore?.list() ?: emptyList()
+        playlistRevision++
     }
 
     /**
@@ -1460,6 +1476,13 @@ internal fun AppRoot(
         }
     }
 
+    fun closeQr() {
+        qrGeneration++
+        qrSession = null
+        qrMessage = null
+        qrExpired = false
+    }
+
     fun refreshQr() {
         val generation = ++qrGeneration
         scope.launch {
@@ -1518,8 +1541,7 @@ internal fun AppRoot(
                 loggedIn = false
                 profile = null
                 clearAccountData()
-                mineMessage = "登录已失效，请重新扫码登录"
-                refreshQr()
+                mineMessage = "登录已失效，请重新登录"
                 loadHomeFeed()
                 syncing = false
                 return@launch
@@ -1566,8 +1588,7 @@ internal fun AppRoot(
                 loggedIn = false
                 profile = null
                 clearAccountData()
-                mineMessage = "登录已失效，请重新扫码登录"
-                refreshQr()
+                mineMessage = "登录已失效，请重新登录"
                 loadHomeFeed()
                 syncing = false
                 return@launch
@@ -1617,11 +1638,15 @@ internal fun AppRoot(
     }
 
     /**
-     * 登录成功统一收尾（扫码/Cookie 共用）：换账号先清旧账号数据，
+     * 登录成功统一收尾：换账号先清旧账号数据，
      * 同步账号并无条件刷新首页推荐（不在推荐频道也刷新缓存，
      * 回到推荐就是新账号的个性化列表，不再只在频道 0 才刷新）。
      */
     fun onLoginSuccess(user: UserProfile, cookie: String, successMessage: String) {
+        closeQr()
+        webLogin = null
+        cookieValidating = false
+        cookieDraft = ""
         val previousUid = profile?.uid ?: cookieStore.uid()?.toLongOrNull()
         if (previousUid != user.uid) clearAccountData()
         cookieValidationGeneration++
@@ -1651,16 +1676,20 @@ internal fun AppRoot(
     androidx.compose.runtime.LaunchedEffect(Unit) {
         loadHomeFeed()
         if (cookieStore.isLoggedIn) syncAccount(showMessage = false)
-        // 未登录不在启动时生成二维码：旧版一开 App 就生成并每 2 秒
-        // 轮询扫码状态，用户在首页/后台听书也一直发网络请求
-        // （2026-12-26 耗电审计）。进「我的」登录区才生成+轮询。
+        // 仅在打开「喜马拉雅扫码」时生成二维码。
     }
 
-    androidx.compose.runtime.LaunchedEffect(route, loggedIn) {
-        if (route == Route.Mine && !loggedIn &&
-            (qrSession == null || qrExpired ||
-                System.currentTimeMillis() >= (qrSession?.expiresAtMs ?: 0))
-        ) refreshQr()
+    if (!loggedIn && route == Route.Mine) webLogin?.let { method ->
+        OfficialLogin(
+            method = method,
+            verify = { api.currentUserResult(it) },
+            onVerified = { user, session ->
+                if (!loggedIn && route == Route.Mine && webLogin == method) {
+                    onLoginSuccess(user, session, "登录成功，正在同步账号…")
+                }
+            },
+            onClose = { webLogin = null },
+        )
     }
 
     androidx.compose.runtime.LaunchedEffect(qrSession?.qrId, loggedIn, route) {
@@ -1669,6 +1698,7 @@ internal fun AppRoot(
         while (System.currentTimeMillis() < session.expiresAtMs) {
             delay(2000)
             val cookie = runCatching { api.checkQrLogin(session.qrId) }.getOrNull()
+            if (qrSession !== session || route != Route.Mine || loggedIn) return@LaunchedEffect
             if (!cookie.isNullOrBlank()) {
                 // 先验证 Cookie 真能拿到当前用户，再宣布登录成功；
                 // 半截 Cookie 直接存下会让界面假登录、同步全失败。
@@ -1677,6 +1707,7 @@ internal fun AppRoot(
                     .getOrElse {
                         CurrentUserResult.Error(it.message ?: "登录验证失败")
                     }
+                if (qrSession !== session || route != Route.Mine || loggedIn) return@LaunchedEffect
                 if (result !is CurrentUserResult.LoggedIn) {
                     qrSession = null
                     qrExpired = true
@@ -1805,8 +1836,19 @@ internal fun AppRoot(
                         qrMessage = qrMessage,
                         qrExpired = qrExpired,
                         onRefreshQr = ::refreshQr,
+                        onCloseQr = ::closeQr,
+                        onWebLogin = { method ->
+                            closeQr()
+                            mineMessage = null
+                            webLogin = method
+                        },
                         cookieDraft = cookieDraft,
-                        onCookieDraftChange = { cookieDraft = it },
+                        onCookieDraftChange = {
+                            cookieValidationGeneration++
+                            cookieValidating = false
+                            mineMessage = null
+                            cookieDraft = it
+                        },
                         onSaveCookie = {
                             when {
                                 cookieValidating -> Unit
@@ -1826,7 +1868,6 @@ internal fun AppRoot(
                                         )
                                     }
                                     if (generation != cookieValidationGeneration) {
-                                        cookieValidating = false
                                         return@launch
                                     }
                                     when (result) {
@@ -1859,7 +1900,6 @@ internal fun AppRoot(
                             // 再拉匿名推荐，订阅页不显示旧账号。
                             clearAccountData()
                             mineMessage = "已退出登录"
-                            refreshQr()
                             loadHomeFeed()
                         },
                         onSync = { syncAccount() },
@@ -2067,7 +2107,11 @@ internal fun AppRoot(
                 Route.About -> AboutScreen(
                     versionName = appVersionName,
                     versionCode = appVersionCode,
-                    updatedAtText = appUpdatedAt,
+                    updatedAtText = remember(appUpdatedAt, appUpdateTimeMs) {
+                        if (appUpdateTimeMs <= 0L) appUpdatedAt
+                        else java.text.SimpleDateFormat("yyyy年M月d日 HH:mm", java.util.Locale.CHINA)
+                            .format(java.util.Date(appUpdateTimeMs))
+                    },
                     onCheckUpdate = { manualUpdateCheck++ },
                     onOpenFeedback = { navigate(Route.Feedback(Route.About), RouteMotion.Push) },
                     bottomInset = bottomOverlayHeight,

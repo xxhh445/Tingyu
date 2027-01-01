@@ -23,35 +23,43 @@ data class HistoryItem(
 class HistoryStore(context: Context) {
     private val prefs = context.getSharedPreferences("xmly_history", Context.MODE_PRIVATE)
 
-    @Synchronized
-    fun list(): List<HistoryItem> {
+    // Activity and service use different HistoryStore instances. Reuse only the
+    // snapshot matching the current preference, including on an external clear.
+    fun list(): List<HistoryItem> = synchronized(LOCK) {
         val raw = prefs.getString(KEY, null) ?: return emptyList()
-        return runCatching {
+        cached?.takeIf { it.raw == raw }?.let { return it.items }
+        val items = runCatching {
             val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    add(
-                        HistoryItem(
-                            track = Track(
-                                id = o.optLong("trackId"),
-                                albumId = o.optLong("albumId"),
-                                title = o.optString("title"),
-                                durationSec = o.optInt("durationSec"),
-                                playCount = 0,
-                                coverUrl = o.optString("coverUrl").ifBlank { null },
-                                albumTitle = o.optString("albumTitle").ifBlank { null },
-                            ),
-                            albumTitle = o.optString("albumTitle"),
-                            coverUrl = o.optString("coverUrl").ifBlank { null },
-                            positionMs = o.optLong("positionMs"),
-                            updatedAtMs = o.optLong("updatedAtMs"),
-                            fromCloud = o.optBoolean("fromCloud", false),
-                        )
-                    )
+                    val item = decode(arr.optJSONObject(i) ?: continue)
+                    if (item.track.id > 0) add(item)
                 }
-            }.filter { it.track.id > 0 }
+            }
         }.getOrDefault(emptyList())
+        cached = Snapshot(raw, items, emptyMap())
+        items
+    }
+
+    private fun decode(o: JSONObject): HistoryItem {
+        val title = o.optString("albumTitle")
+        val cover = o.optString("coverUrl").ifBlank { null }
+        return HistoryItem(
+            track = Track(
+                id = o.optLong("trackId"),
+                albumId = o.optLong("albumId"),
+                title = o.optString("title"),
+                durationSec = o.optInt("durationSec"),
+                playCount = 0,
+                coverUrl = cover,
+                albumTitle = title.ifBlank { null },
+            ),
+            albumTitle = title,
+            coverUrl = cover,
+            positionMs = o.optLong("positionMs"),
+            updatedAtMs = o.optLong("updatedAtMs"),
+            fromCloud = o.optBoolean("fromCloud", false),
+        )
     }
 
     /**
@@ -68,7 +76,7 @@ class HistoryStore(context: Context) {
 
     private fun recordLocked(
         track: Track, albumTitle: String, coverUrl: String?,
-        positionMs: Long = 0, touchUpdatedAt: Boolean = true,
+        positionMs: Long = 0, touchUpdatedAt: Boolean = true, durable: Boolean = false,
     ) {
         val items = list()
         val existing = items.firstOrNull { it.track.id == track.id }
@@ -92,7 +100,7 @@ class HistoryStore(context: Context) {
                 listOf(item) + items.filterNot { it.track.id == track.id }
             } else {
                 items.map { if (it.track.id == track.id) item else it }
-            }
+            }, durable = durable,
         )
     }
 
@@ -169,12 +177,10 @@ class HistoryStore(context: Context) {
         if (list().any { it.track.id == track.id }) {
             updatePositionLocked(track.id, positionMs, durable)
         } else {
-            recordLocked(track, albumTitle, coverUrl, positionMs)
-            if (durable) save(list(), durable = true)
+            recordLocked(track, albumTitle, coverUrl, positionMs, durable = durable)
         }
     }
 
-    @Synchronized
     fun positionFor(trackId: Long): Long {
         val item = list().firstOrNull { it.track.id == trackId } ?: return 0
         val durationMs = item.track.durationSec * 1000L
@@ -184,7 +190,10 @@ class HistoryStore(context: Context) {
         return item.positionMs
     }
 
-    fun clear() = synchronized(LOCK) { prefs.edit().remove(KEY).apply() }
+    fun clear() = synchronized(LOCK) {
+        cached = null
+        prefs.edit().remove(KEY).apply()
+    }
 
     /**
      * 云端历史同步成功后合并进本机断点：更新后/重开 App 时即使云端
@@ -291,26 +300,45 @@ class HistoryStore(context: Context) {
 
     fun clearCloudHistory() = synchronized(LOCK) { prefs.edit().remove(CLOUD_KEY).apply() }
 
+    private data class Entry(val item: HistoryItem, val json: String)
+    private data class Snapshot(val raw: String, val items: List<HistoryItem>, val entries: Map<Long, Entry>)
+
+    private fun encode(item: HistoryItem): Entry {
+        val obj = JSONObject()
+            .put("trackId", item.track.id)
+            .put("albumId", item.track.albumId)
+            .put("title", item.track.title)
+            .put("durationSec", item.track.durationSec)
+            .put("albumTitle", item.albumTitle)
+            .put("coverUrl", item.coverUrl ?: "")
+            .put("positionMs", item.positionMs)
+            .put("updatedAtMs", item.updatedAtMs)
+            .put("fromCloud", item.fromCloud)
+        // Keep only fields that survive a restart, never a temporary playback URL.
+        return Entry(decode(obj), obj.toString())
+    }
+
     private fun save(items: List<HistoryItem>, durable: Boolean = false) {
-        val arr = JSONArray()
-        items.take(100).forEach { item ->
-            arr.put(
-                JSONObject()
-                    .put("trackId", item.track.id)
-                    .put("albumId", item.track.albumId)
-                    .put("title", item.track.title)
-                    .put("durationSec", item.track.durationSec)
-                    .put("albumTitle", item.albumTitle)
-                    .put("coverUrl", item.coverUrl ?: "")
-                    .put("positionMs", item.positionMs)
-                    .put("updatedAtMs", item.updatedAtMs)
-                    .put("fromCloud", item.fromCloud)
-            )
+        val previous = cached?.entries
+        val entries = HashMap<Long, Entry>(items.size.coerceAtMost(100))
+        val out = StringBuilder(cached?.raw?.length ?: 256).append('[')
+        val stored = buildList {
+            for (index in 0 until minOf(100, items.size)) {
+                val item = items[index]
+                val id = item.track.id
+                val entry = previous?.get(id)?.takeIf { it.item === item } ?: encode(item)
+                if (index > 0) out.append(',')
+                out.append(entry.json)
+                if (id > 0) {
+                    entries[id] = entry
+                    add(entry.item)
+                }
+            }
         }
-        val edit = prefs.edit().putString(KEY, arr.toString())
-        // 暂停/切集/服务销毁时同步落盘：覆盖更新会杀进程，
-        // 只 apply 的异步写可能还没刷到磁盘就被杀，断点回退。
+        val raw = out.append(']').toString()
+        val edit = prefs.edit().putString(KEY, raw)
         if (durable) edit.commit() else edit.apply()
+        cached = Snapshot(raw, stored, entries)
     }
 
     private companion object {
@@ -319,5 +347,6 @@ class HistoryStore(context: Context) {
         // Activity 与 PlaybackService 各持一个 HistoryStore 实例，
         // 读-改-写必须跨实例互斥，否则后台存进度会盖掉界面刚写的断点。
         private val LOCK = Any()
+        private var cached: Snapshot? = null
     }
 }

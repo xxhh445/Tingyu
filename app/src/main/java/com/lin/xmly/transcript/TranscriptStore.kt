@@ -14,6 +14,7 @@ class TranscriptStore private constructor(context: Context) {
     companion object {
         // Activity and playback service can own different DownloadStores.
         @Volatile private var instance: TranscriptStore? = null
+        internal fun followingPlayback() = instance?.let { it.running && it.preparingId == null } == true
 
         // Playback may continue after the reader leaves composition. Never start
         // recognition or load a model solely because the service is playing.
@@ -225,9 +226,12 @@ class TranscriptStore private constructor(context: Context) {
                     status = if (background) "下一集文稿已就绪" else "本机文稿"
                     return@launch
                 }
-                val draft = withContext(disk) { synchronized(files) { files.restore(id) } }
+                val (draft, restored) = withContext(disk) {
+                    val draft = synchronized(files) { files.restore(id) }
+                    draft to if (background) emptyList() else draft.ordered()
+                }
                 if (!background) {
-                    savedRows = draft.ordered()
+                    savedRows = restored
                     rows = savedRows
                     covered = draft.blocks.keys.toSet()
                 }
@@ -243,6 +247,7 @@ class TranscriptStore private constructor(context: Context) {
                     return@launch
                 }
                 val result = withContext(Dispatchers.IO) {
+                    var committed = restored
                     if (audio == null) checkNetwork()
                     prepareModel(root, if (bundled) assets else null, ::report, ::checkNetwork)
                     update { installed = true }
@@ -250,7 +255,10 @@ class TranscriptStore private constructor(context: Context) {
                         { if (background) 0L else priorityMs }, { seekGeneration }, ::checkNetwork, ::report,
                         previewEnabled = { !background && visibleReader == id },
                         live = { partial ->
-                            if (!background) update { rows = (savedRows + partial).sortedBy { it.start } }
+                            if (!background) {
+                                val preview = committed.withPreview(partial)
+                                update { rows = preview }
+                            }
                         },
                         save = { state, start, part ->
                             synchronized(files) {
@@ -260,6 +268,7 @@ class TranscriptStore private constructor(context: Context) {
                             }
                             if (!background) {
                                 val snapshot = state.ordered()
+                                committed = snapshot
                                 val done = state.blocks.keys.toSet()
                                 update {
                                     savedRows = snapshot

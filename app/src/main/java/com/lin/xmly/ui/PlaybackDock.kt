@@ -89,12 +89,14 @@ private fun MiniPlayer(player: PlayerController, onPlayer: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f).pressClickable(0.985f, onPlayer).heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                CoverImage(player.currentCoverUrl, Modifier.size(48.dp), corner = 12.dp)
+                androidx.compose.runtime.key(player.artworkRetry) {
+                    CoverImage(player.currentCoverUrl, Modifier.size(48.dp), corner = 12.dp)
+                }
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f).padding(end = 10.dp)) {
                     Text(track.title, style = XmlyType.BodyRegular, fontWeight = FontWeight.SemiBold,
                         color = XmlyColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(if (!playing && player.positionMs > 5000) "听至 ${formatMs(player.positionMs)} · 继续播放"
+                    Text(player.recoveryMessage ?: if (!playing && player.positionMs > 5000) "听至 ${formatMs(player.positionMs)} · 继续播放"
                         else player.currentAlbumTitle, style = XmlyType.Caption,
                         color = XmlyColors.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }

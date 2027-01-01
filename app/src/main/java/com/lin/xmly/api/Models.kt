@@ -134,4 +134,4 @@ data class AlbumTracksPage(
     val pageSize: Int,
 )
 
-class ApiException(message: String, val ret: Int? = null) : Exception(message)
+class ApiException(message: String, val ret: Int? = null, cause: Throwable? = null) : Exception(message, cause)

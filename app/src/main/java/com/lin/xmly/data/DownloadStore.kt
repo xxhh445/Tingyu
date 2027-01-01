@@ -60,12 +60,14 @@ class DownloadStore(
     private val prefs = context.getSharedPreferences("xmly_downloads", Context.MODE_PRIVATE)
     private val dir = File(context.filesDir, "downloads").apply { mkdirs() }
     private val scope = CoroutineScope(Dispatchers.Main)
-    val transcripts = com.lin.xmly.transcript.TranscriptStore.get(context)
+    private val appContext = context.applicationContext
+    val transcripts by lazy { com.lin.xmly.transcript.TranscriptStore.get(appContext) }
     private val jobs = mutableMapOf<Long, Job>()
     /** 同时下载上限 2：多集连点不能无限并发抢带宽/连接。 */
     private val downloadSemaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
     /** 元数据 JSON 解析失败：原串已隔离备份，禁止回写空表覆盖。 */
     private var metadataCorrupt = false
+    private var droppedMissingFiles = false
     /** 每次下载一个代次：取消后立刻重下，旧协程不能删新文件/清新进度。 */
     private val generations = mutableMapOf<Long, Long>()
     private var nextGeneration = 0L
@@ -139,7 +141,7 @@ class DownloadStore(
                 file.name.endsWith(".audio") && id !in keep -> file.delete()
             }
         }
-        save()
+        if (droppedMissingFiles) save()
     }
 
     fun fileFor(trackId: Long): File = File(dir, "$trackId.audio")
@@ -426,8 +428,11 @@ class DownloadStore(
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val id = o.optLong("trackId")
-                    val file = fileFor(id)
-                    if (id <= 0 || !file.exists() || file.length() <= 0) continue
+                    val size = if (id > 0) fileFor(id).length() else 0L
+                    if (size <= 0) {
+                        droppedMissingFiles = true
+                        continue
+                    }
                     add(
                         CachedTrack(
                             track = Track(
@@ -442,7 +447,7 @@ class DownloadStore(
                             ),
                             albumTitle = o.optString("albumTitle"),
                             coverUrl = o.optString("coverUrl").ifBlank { null },
-                            sizeBytes = file.length(),
+                            sizeBytes = size,
                             cachedAtMs = o.optLong("cachedAtMs"),
                             quality = runCatching {
                                 AudioQuality.valueOf(o.optString("quality", AudioQuality.HIGH.name))

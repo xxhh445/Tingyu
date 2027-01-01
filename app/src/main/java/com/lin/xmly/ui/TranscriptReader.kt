@@ -98,9 +98,15 @@ internal fun TranscriptReader(
         }
     }
     val rows = if (ready) heldRows ?: store.rows else emptyList()
-    val position = (player.positionMs - options.offsetMs).coerceAtLeast(0)
-    val missing = ready && !store.complete && rows.isNotEmpty() && follow &&
-        blockAt(position) !in store.covered && !rows.hasNearbySpeech(position)
+    val missing by remember(ready, rows, follow, store, player) {
+        derivedStateOf {
+            if (!ready || store.complete || rows.isEmpty() || !follow) false
+            else {
+                val position = (player.positionMs - options.offsetMs).coerceAtLeast(0)
+                blockAt(position) !in store.covered && !rows.hasNearbySpeech(position)
+            }
+        }
+    }
     val canRetry = ready && !store.running && !store.complete
     Column(Modifier.fillMaxSize()
         .padding(horizontal = if (full) 20.dp else 24.dp)) {
@@ -176,10 +182,10 @@ internal fun TranscriptReader(
                 verticalAlignment = Alignment.CenterVertically) {
                 Action(if (follow) "跟随中" else "回到当前") { heldRows = if (follow) rows else null }
                 Label("左右滑动翻页", 13, ink.copy(alpha = 0.7f))
-                Action("${player.speed}×") { player.cycleSpeed() }
+                Action("${player.speed}×") { onPanel(ToolPanel.Speed) }
             }
         }
-        if (full && !hidden) ReaderTransport(player, onAlbum) { heldRows = null }
+        if (full && !hidden) ReaderTransport(player, onAlbum, onPanel) { heldRows = null }
     }
 }
 
@@ -196,7 +202,7 @@ private fun Action(label: String, color: Color = ink, click: () -> Unit) {
 }
 
 @Composable
-private fun ReaderTransport(player: PlayerController, onAlbum: (() -> Unit)?, follow: () -> Unit) {
+private fun ReaderTransport(player: PlayerController, onAlbum: (() -> Unit)?, onPanel: (ToolPanel) -> Unit, follow: () -> Unit) {
     val duration = player.durationMs.coerceAtLeast(0)
     var preview by remember(player.currentTrack?.id) { mutableStateOf<Float?>(null) }
     val fraction = preview ?: (player.positionMs.toFloat() / duration.coerceAtLeast(1)).coerceIn(0f, 1f)
@@ -246,8 +252,8 @@ private fun ReaderTransport(player: PlayerController, onAlbum: (() -> Unit)?, fo
         Box(Modifier.size(48.dp).clickable { player.playNext() }, contentAlignment = Alignment.Center) {
             SkipGlyph(true, ink, 25.dp)
         }
-        Action(if (player.sleepTimerMinutes == 0) "定时" else formatMs(player.sleepRemainingMs)) {
-            player.cycleSleepTimer()
+        Action(player.timerLabel() ?: "定时") {
+            onPanel(ToolPanel.Timer)
         }
     }
 }
@@ -280,22 +286,16 @@ private fun makeBook(rows: List<Paragraph>, full: Boolean): Book {
     return Book(text.toString(), starts, stops)
 }
 
-private fun paginate(book: Book, measurer: TextMeasurer, width: Int, height: Int, style: TextStyle): List<IntRange> {
-    val pages = ArrayList<IntRange>()
-    var start = 0
-    for (stop in book.stops) {
-        while (start < stop) {
-            if (book.text[start] == '\n') { start++; continue }
-            val chunk = book.text.substring(start, minOf(stop, start + 1200))
-            val measured = measurer.measure(chunk, style, constraints = Constraints(maxWidth = width))
-            var last = 0
-            while (last + 1 < measured.lineCount && measured.getLineBottom(last + 1) <= height) last++
-            val end = start + measured.getLineEnd(last).coerceAtLeast(1)
-            pages.add(start until end)
-            start = end
-        }
+private fun ReadingPagination.paginate(
+    book: Book, measurer: TextMeasurer, width: Int, height: Int, style: TextStyle,
+): List<IntRange> {
+    val bounds = Constraints(maxWidth = width)
+    return layout(book.text, book.stops) { chunk ->
+        val measured = measurer.measure(chunk, style, constraints = bounds)
+        var last = 0
+        while (last + 1 < measured.lineCount && measured.getLineBottom(last + 1) <= height) last++
+        measured.getLineEnd(last)
     }
-    return pages
 }
 
 @Composable
@@ -320,7 +320,9 @@ private fun ReadingPages(
     val match = rows.binarySearchBy(adjusted) { it.start }
     val absolute = if (match >= 0) match else (-match - 2).coerceAtLeast(0)
     val base = if (full) 0 else absolute / 24 * 24
-    val window = if (full) rows else rows.subList(base, minOf(rows.size, base + 24))
+    val window = remember(rows, base, full) {
+        if (full) rows else rows.subList(base, minOf(rows.size, base + 24))
+    }
     val index = absolute - base
     val book = remember(window, full) { makeBook(window, full) }
     val head = book.starts[index] + window[index].highlighted(adjusted)
@@ -336,8 +338,9 @@ private fun ReadingPages(
         )
         val width = constraints.maxWidth.coerceAtLeast(1)
         val height = constraints.maxHeight.coerceAtLeast(1)
-        val pages = remember(book, width, height, style, measurer) {
-            paginate(book, measurer, width, height, style)
+        val pagination = remember(width, height, style, measurer) { ReadingPagination() }
+        val pages = remember(book, pagination) {
+            pagination.paginate(book, measurer, width, height, style)
         }
         val found = pages.binarySearch { it.first.compareTo(cursor) }
         val target = if (found >= 0) found else (-found - 2).coerceAtLeast(0)
@@ -353,7 +356,7 @@ private fun ReadingPages(
         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), userScrollEnabled = full,
             verticalAlignment = if (full) Alignment.Top else Alignment.CenterVertically) { page ->
             val range = pages[page]
-            val content = book.text.substring(range).trimEnd('\n')
+            val content = remember(book.text, range) { book.text.substring(range).trimEnd('\n') }
             var layout by remember(range, width, style) { mutableStateOf<TextLayoutResult?>(null) }
             var textTop by remember { mutableFloatStateOf(0f) }
             val marked = buildAnnotatedString {

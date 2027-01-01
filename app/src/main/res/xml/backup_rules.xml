@@ -2,4 +2,5 @@
 <!-- 登录 Cookie 不进云备份；其余本机设置/历史可备份。 -->
 <full-backup-content>
     <exclude domain="sharedpref" path="xmly_account.xml" />
+    <exclude domain="root" path="app_webview/" />
 </full-backup-content>

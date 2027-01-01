@@ -28,7 +28,8 @@ class ProgressWritebackManager(
 ) {
     // 界面与后台服务各建一个管理器，必须共用同一队列实例与锁，
     // 否则两边会同时读到同一条待同步并重复上报。
-    private val store = sharedStore(context)
+    private val appContext = context.applicationContext
+    private val store by lazy { sharedStore(appContext) }
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val mutex = sharedMutex
     @Volatile private var lastEnqueueAtMs = 0L
