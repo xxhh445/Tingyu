@@ -22,8 +22,8 @@ android {
         // lin 的小米 15 Pro 远高于此；不为旧机型做降级包袱。
         minSdk = 33
         targetSdk = 37
-        versionCode = 38
-        versionName = "0.8.0"
+        versionCode = 41
+        versionName = "0.8.1"
         ndk { abiFilters += "arm64-v8a" }
         // 轻量化：只保留简体中文资源（其余语言走默认 values），
         // 砍掉 core/media3 带进来的 70+ 语言包。
