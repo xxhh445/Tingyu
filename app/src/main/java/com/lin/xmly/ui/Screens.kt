@@ -631,6 +631,9 @@ fun AlbumScreen(
     // 曲目加载失败/为空时的重试入口，供 MainActivity 接重新拉曲目；
     // 未传则不显示重试按钮（不放点了没反应的假入口）。
     onRetryTracks: (() -> Unit)? = null,
+    subscribed: Boolean = false,
+    checkingSubscription: Boolean = false,
+    onSubscription: (() -> Unit)? = null,
 ) {
     // 上滑曲目列表时头部收缩（封面变小、简介/标签收起），给列表让高度
     val trackListState = rememberLazyListState()
@@ -688,6 +691,14 @@ fun AlbumScreen(
                 Text(album.title, Modifier.weight(1f).padding(horizontal = 8.dp), style = XmlyType.Body,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, color = XmlyColors.TextPrimary)
             } else Spacer(Modifier.weight(1f))
+            if (onSubscription != null && album.id > 0) TextAction(
+                when {
+                    checkingSubscription -> "核对中"
+                    subscribed -> "已订阅"
+                    else -> "订阅"
+                },
+                enabled = !checkingSubscription, accent = !subscribed, action = onSubscription,
+            )
             if (onOpenComments != null) TextAction("评论", action = onOpenComments)
             if (onBatchDownload != null && tracks.isNotEmpty()) {
                 TextAction(if (batchDownloadBusy) "缓存中…" else "批量缓存", !batchDownloadBusy) {
@@ -1235,7 +1246,9 @@ fun SubscriptionScreen(
             PageHeader("订阅") {
                 if (loggedIn) GlassPill(if (loading) "同步中…" else "刷新同步") { if (!loading) onRefresh() }
             }
-            if (loggedIn) Text("已与喜马拉雅账号同步", style = XmlyType.Meta, color = XmlyColors.TextSecondary)
+            if (loggedIn && message == null) Text(
+                if (loading) "正在同步喜马拉雅订阅…" else "在专辑详情页点「订阅」即可管理云端订阅",
+                style = XmlyType.Meta, color = XmlyColors.TextSecondary)
             message?.let {
                 Spacer(Modifier.height(12.dp))
                 Text(it, style = XmlyType.Meta, color = XmlyColors.Accent, lineHeight = 19.sp)
@@ -1243,7 +1256,7 @@ fun SubscriptionScreen(
             Spacer(Modifier.height(8.dp))
             if (!loggedIn) {
                 EmptyCard("还没有登录", "到「我的」登录喜马拉雅账号，即可同步订阅。", "去登录", onGoMine)
-            } else if (!loading && albums.isEmpty()) {
+            } else if (!loading && albums.isEmpty() && message == null) {
                 EmptyCard("暂无订阅", "账号里订阅的专辑会显示在这里。", "重新同步", onRefresh)
             }
         }

@@ -41,7 +41,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lin.xmly.api.Album
-import com.lin.xmly.api.ApiException
 import com.lin.xmly.api.Track
 import com.lin.xmly.api.XimalayaApi
 import com.lin.xmly.api.Anchor
@@ -50,6 +49,7 @@ import com.lin.xmly.api.CurrentUserResult
 import com.lin.xmly.api.QrLoginSession
 import com.lin.xmly.api.UserProfile
 import com.lin.xmly.data.CookieStore
+import com.lin.xmly.data.checkSavedSession
 import com.lin.xmly.data.DownloadStore
 import com.lin.xmly.data.ThemeMode
 import com.lin.xmly.data.ThemeStore
@@ -77,6 +77,7 @@ import com.lin.xmly.ui.pressClickable
 import com.lin.xmly.ui.AddToPlaylistOverlay
 import com.lin.xmly.ui.MineScreen
 import com.lin.xmly.ui.OfficialLogin
+import com.lin.xmly.ui.OfficialSubscription
 import com.lin.xmly.ui.WebLoginMethod
 import com.lin.xmly.ui.PlayerScreen
 import com.lin.xmly.ui.PlaylistDetailScreen
@@ -421,6 +422,8 @@ internal fun AppRoot(
     var cloudHistoryMessage by remember { mutableStateOf<String?>(null) }
     var syncing by remember { mutableStateOf(false) }
     var subscriptionMessage by remember { mutableStateOf<String?>(null) }
+    var subscriptionAlbum by remember { mutableStateOf<Album?>(null) }
+    var checkingSubscription by remember { mutableStateOf<Long?>(null) }
     var qrSession by remember { mutableStateOf<QrLoginSession?>(null) }
     var qrMessage by remember { mutableStateOf<String?>(null) }
     var qrExpired by remember { mutableStateOf(false) }
@@ -515,6 +518,8 @@ internal fun AppRoot(
         cloudHistory = emptyList()
         cloudHistoryMessage = null
         subscriptionMessage = null
+        subscriptionAlbum = null
+        checkingSubscription = null
         historyStore.clearCloudHistory()
         recommendedAlbums = emptyList()
         recommendedPage = 1
@@ -1509,8 +1514,8 @@ internal fun AppRoot(
         }
     }
 
-    fun syncAccount(showMessage: Boolean = true) {
-        if (!cookieStore.isLoggedIn) return
+    fun syncAccount(showMessage: Boolean = true, checkAlbum: Long? = null) {
+        val savedCookie = cookieStore.cookie ?: return
         // 非手动同步（切 tab/回前台）60 秒内只跑一次：一次同步最多
         // 30+ 个分页请求，反复切 tab 不该反复全量拉（耗电审计）。
         // 手动点同步/刷新（showMessage=true）不受节流。
@@ -1519,6 +1524,7 @@ internal fun AppRoot(
         ) return
         if (syncing && !showMessage) return
         val generation = ++syncGeneration
+        checkingSubscription = checkAlbum
         lastAccountSyncAt = System.currentTimeMillis()
         scope.launch {
             syncing = true
@@ -1527,11 +1533,23 @@ internal fun AppRoot(
             val cloudDeferred = async { runCatching { api.myAllCloudHistory() } }
             // 三态区分：明确未登录才清登录态；接口/网络异常只提示
             // 同步异常，保留已有订阅/云端缓存、不假退出。
-            val userResult = runCatching { api.currentUserResult() }
+            var renewedCookie = savedCookie
+            val userResult = runCatching {
+                checkSavedSession(
+                    verify = { api.currentUserResult(savedCookie) { renewedCookie = it } },
+                    historyFailure = { cloudDeferred.await().exceptionOrNull() },
+                )
+            }
                 .getOrElse {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
                     CurrentUserResult.Error(it.message ?: "同步账号失败，请稍后重试")
                 }
             if (generation != syncGeneration) return@launch
+            if (cookieStore.cookie != savedCookie) {
+                checkingSubscription = null
+                syncing = false
+                return@launch
+            }
             if (userResult is CurrentUserResult.NotLoggedIn) {
                 // 明确失效：清 Cookie 与全部账号数据，订阅页/继续收听
                 // 不再显示旧账号，推荐缓存也清掉等重新登录后刷新。
@@ -1542,6 +1560,7 @@ internal fun AppRoot(
                 profile = null
                 clearAccountData()
                 mineMessage = "登录已失效，请重新登录"
+                if (checkAlbum != null) showGlobalError("登录已失效，请在「我的」重新登录")
                 loadHomeFeed()
                 syncing = false
                 return@launch
@@ -1558,6 +1577,7 @@ internal fun AppRoot(
                 }
                 profile = user
                 loggedIn = true
+                if (renewedCookie != savedCookie) cookieStore.cookie = renewedCookie
             }
             // 异常时仍尝试同步其余数据（关注用已知 uid），
             // 任一成功就更新、失败保留旧数据。
@@ -1572,28 +1592,24 @@ internal fun AppRoot(
                     Result.failure(IllegalStateException("账号同步失败"))
                 }
             }
-            val cloudHist = cloudDeferred.await()
+            // 先反馈专辑页的操作结果，不等历史、喜欢和关注全部翻页结束。
             val subs = subsDeferred.await()
+            if (generation != syncGeneration) return@launch
+            val wasSubscribed = checkAlbum != null && subscriptions.any { it.id == checkAlbum }
+            subs.onSuccess { subscriptions = it }
+            checkingSubscription = null
+            if (checkAlbum != null && (route as? Route.AlbumDetail)?.album?.id == checkAlbum) {
+                when {
+                    subs.isFailure -> showGlobalError("暂时无法核对订阅，请稍后在「订阅」刷新")
+                    subscriptions.any { it.id == checkAlbum } -> showGlobalError("已同步，当前已订阅")
+                    wasSubscribed -> showGlobalError("这张专辑已不在云端订阅列表中")
+                    else -> showGlobalError("云端尚未显示订阅，可稍后刷新")
+                }
+            }
+            val cloudHist = cloudDeferred.await()
             val likes = likesDeferred.await()
             val follows = followsDeferred.await()
             if (generation != syncGeneration) return@launch
-            // 账号接口明确 401 同样是登录失效（当前用户接口异常时兜底判定）；
-            // 403/风控/网络失败不算失效，不清数据。
-            val explicitExpired = listOf(cloudHist, subs, likes).any { result ->
-                (result.exceptionOrNull() as? ApiException)?.ret == 401
-            }
-            if (explicitExpired && cookieStore.isLoggedIn) {
-                syncGeneration++
-                cookieStore.clear()
-                loggedIn = false
-                profile = null
-                clearAccountData()
-                mineMessage = "登录已失效，请重新登录"
-                loadHomeFeed()
-                syncing = false
-                return@launch
-            }
-            subs.onSuccess { subscriptions = it }
             likes.onSuccess { likedTracks = it }
             follows.onSuccess { following = it }
             cloudHist.onSuccess {
@@ -1613,11 +1629,8 @@ internal fun AppRoot(
             ).mapNotNull { (label, result) ->
                 result.exceptionOrNull()?.let { "$label（${it.message ?: "失败"}）" }
             }
-            subscriptionMessage = when {
-                failures.isNotEmpty() ->
-                    "同步异常，已保留上次数据：${failures.first()}"
-                userError != null -> "同步异常，已保留上次数据：$userError"
-                else -> null
+            subscriptionMessage = subs.exceptionOrNull()?.let {
+                "订阅同步失败，已保留上次数据。${it.message.orEmpty()}"
             }
             if (showMessage) {
                 mineMessage = when {
@@ -1679,10 +1692,16 @@ internal fun AppRoot(
         // 仅在打开「喜马拉雅扫码」时生成二维码。
     }
 
+    if (loggedIn) subscriptionAlbum?.let { album ->
+        OfficialSubscription(album.id, cookieStore.cookie.orEmpty()) {
+            subscriptionAlbum = null
+            syncAccount(checkAlbum = album.id)
+        }
+    }
     if (!loggedIn && route == Route.Mine) webLogin?.let { method ->
         OfficialLogin(
             method = method,
-            verify = { api.currentUserResult(it) },
+            verify = { session, renew -> api.currentUserResult(session, renew) },
             onVerified = { user, session ->
                 if (!loggedIn && route == Route.Mine && webLogin == method) {
                     onLoginSuccess(user, session, "登录成功，正在同步账号…")
@@ -1703,7 +1722,8 @@ internal fun AppRoot(
                 // 先验证 Cookie 真能拿到当前用户，再宣布登录成功；
                 // 半截 Cookie 直接存下会让界面假登录、同步全失败。
                 qrMessage = "扫码确认成功，正在验证登录…"
-                val result = runCatching { api.currentUserResult(cookie) }
+                var verifiedCookie: String = cookie
+                val result = runCatching { api.currentUserResult(cookie) { verifiedCookie = it } }
                     .getOrElse {
                         CurrentUserResult.Error(it.message ?: "登录验证失败")
                     }
@@ -1721,7 +1741,7 @@ internal fun AppRoot(
                 qrSession = null
                 qrExpired = false
                 qrMessage = null
-                onLoginSuccess(result.profile, cookie, "扫码登录成功，正在同步账号…")
+                onLoginSuccess(result.profile, verifiedCookie, "扫码登录成功，正在同步账号…")
                 return@LaunchedEffect
             }
         }
@@ -1859,9 +1879,9 @@ internal fun AppRoot(
                                     val generation = ++cookieValidationGeneration
                                     cookieValidating = true
                                     mineMessage = "正在验证登录…"
-                                    val normalized = CookieStore.normalize(cookieDraft)
+                                    var normalized = CookieStore.normalize(cookieDraft)
                                     val result = runCatching {
-                                        api.currentUserResult(normalized)
+                                        api.currentUserResult(normalized) { normalized = it }
                                     }.getOrElse {
                                         CurrentUserResult.Error(
                                             it.message ?: "验证失败，检查网络后重试"
@@ -1960,6 +1980,16 @@ internal fun AppRoot(
                 }
                 is Route.AlbumDetail -> AlbumScreen(
                     album = detailAlbum ?: r.album,
+                    subscribed = subscriptions.any { it.id == r.album.id },
+                    checkingSubscription = checkingSubscription == r.album.id,
+                    onSubscription = {
+                        if (loggedIn) subscriptionAlbum = r.album
+                        else {
+                            mineMessage = "请先登录喜马拉雅账号，再到专辑页订阅"
+                            tab = 2
+                            navigate(Route.Mine, RouteMotion.TabForward)
+                        }
+                    },
                     tracks = tracks,
                     loading = detailLoading,
                     message = detailMessage,

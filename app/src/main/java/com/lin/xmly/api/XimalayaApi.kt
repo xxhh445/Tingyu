@@ -1,6 +1,7 @@
 package com.lin.xmly.api
 
 import com.lin.xmly.feedback.DiagnosticsLog
+import com.lin.xmly.data.AccountSession
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -639,18 +640,28 @@ class XimalayaApi(
      * 界面据此决定「清登录态重新扫码」还是「同步失败稍后重试」，
      * 不能再把两者都当未登录。
      */
-    suspend fun currentUserResult(cookieOverride: String? = null): CurrentUserResult {
+    suspend fun currentUserResult(
+        cookieOverride: String? = null,
+        onRenewed: (String) -> Unit = {},
+    ): CurrentUserResult {
         val cookie = cookieOverride ?: cookieProvider()
         if (cookie.isNullOrBlank()) return CurrentUserResult.NotLoggedIn
-        val json = try {
-            getJson("$BASE/revision/main/getCurrentUser", referer = "$BASE/", cookieOverride = cookie)
+        return try {
+            val response = getRaw("$BASE/revision/main/getCurrentUser", referer = "$BASE/",
+                cookieOverride = cookie, followRedirects = false)
+            if (response.code !in 200..299) return CurrentUserResult.Error("账号验证暂时不可用，请稍后刷新")
+            val result = parseCurrentUser(parseJson(response.text))
+            if (result is CurrentUserResult.LoggedIn) {
+                val updated = AccountSession.renewed(cookie, result.profile.uid, response.setCookies)
+                if (updated != cookie) onRenewed(updated)
+            }
+            result
         } catch (e: CancellationException) {
             throw e
         } catch (e: ApiException) {
-            return if (e.ret == 401) CurrentUserResult.NotLoggedIn
+            if (e.ret == 401) CurrentUserResult.NotLoggedIn
             else CurrentUserResult.Error(e.message ?: "同步账号失败，请稍后重试", e.ret)
         }
-        return parseCurrentUser(json)
     }
 
     /** getCurrentUser 响应解析（纯逻辑，单测覆盖三态）。 */
@@ -857,7 +868,7 @@ class XimalayaApi(
             referer = "$BASE/my/history",
         )
         if (optBooleanLenient(json, "isNeedLogin", false)) {
-            throw ApiException("登录已失效。去「我的」重新登录", 401)
+            throw ApiException("收听历史暂未通过账号验证，请稍后刷新", 401)
         }
         checkRet(json, "同步收听历史")
         val data = json.optJSONObject("data")
@@ -1212,7 +1223,7 @@ class XimalayaApi(
     private fun humanError(ret: Int, msg: String, action: String): ApiException {
         val text = when {
             ret == 401 || msg.contains("未登录") || msg.contains("need login", true) ->
-                "登录已失效。去「我的」重新登录"
+                "${action}暂未通过账号验证，请稍后刷新"
             ret == 924 || msg.contains("下架") -> "这个内容已下架，换一个试试"
             ret == 927 || msg.contains("地区") || msg.contains("版权方") ->
                 "这个内容在当前地区暂时不能播放"
@@ -1223,7 +1234,7 @@ class XimalayaApi(
         return ApiException(text, ret)
     }
 
-    private data class RawResponse(val text: String, val setCookies: List<String>)
+    private class RawResponse(val text: String, val setCookies: List<String>, val code: Int)
 
     private suspend fun getJson(
         url: String,
@@ -1282,7 +1293,7 @@ class XimalayaApi(
             if (code !in 200..299) {
                 throw ApiException(
                     when (code) {
-                        401, 403 -> "登录已失效或被平台风控。重新登录后再试"
+                        401, 403 -> "本次请求未通过平台验证，请稍后重试"
                         404, 405 -> "平台${action}接口已变更，暂时不能${action}"
                         429 -> "请求太频繁，被平台限流了。稍后再试"
                         else -> "${action}失败（HTTP $code），稍后再试"
@@ -1352,7 +1363,7 @@ class XimalayaApi(
             if (code !in 200..399 || (code in 300..399 && followRedirects)) {
                 throw ApiException(
                     when (code) {
-                        401, 403 -> "登录已失效或被平台风控。重新登录后再试"
+                        401, 403 -> "本次请求未通过平台验证，请稍后重试"
                         404 -> "内容不存在或已下架"
                         429 -> "请求太频繁，被平台限流了。稍后再试"
                         else -> "网络请求失败（HTTP $code），稍后再试"
@@ -1363,7 +1374,7 @@ class XimalayaApi(
             val setCookies = conn.headerFields.entries
                 .filter { it.key?.equals("Set-Cookie", ignoreCase = true) == true }
                 .flatMap { it.value }
-            RawResponse(text, setCookies)
+            RawResponse(text, setCookies, code)
         } catch (e: CancellationException) {
             throw e
         } catch (e: SocketTimeoutException) {
